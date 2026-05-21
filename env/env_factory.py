@@ -14,7 +14,6 @@ PROJECT_ROOT = Path.cwd()
 SCENE_XML = PROJECT_ROOT / "assets" / "scene_linker.xml"
 
 print(PROJECT_ROOT)
-from randomize_Cube_pos import Workspace2D, randomize_cube_positions
 
 import numpy as np
 import mujoco
@@ -22,11 +21,7 @@ from rcs.envs.configs import EmptyWorldSO101
 from rcs.envs.base import ControlMode, RelativeTo
 
 
-ws = Workspace2D(
-    x_range=(0.10, 0.30),
-    y_range=(-0.15, 0.15),
-    yaw_range=(-np.pi, np.pi),
-)
+
 
 cube_names = [
     "blue_cube_body", "green_cube_body", "orange_cube_body",
@@ -379,22 +374,4 @@ def step_env_with_gui(env: Any, action: Any, gui: Optional[MujocoGuiHandle] = No
         gui.sync()
         return out        
 
-if __name__ == "__main__":
-    bundle = make_so101_sim(with_cameras=True, headless=False, debug_print=True)
-    # Example: render one frame if the camera exists
-    if "robotwrist" in bundle.camera_names:
-        
-        renderer = make_renderer(bundle.sim)
-        
-        img = render_camera(renderer, bundle.sim, "robotwrist")
-        
-        open_mujoco_gui_from_rcs(bundle.env, background=True, fps=60.0)
-        
-        import matplotlib.pyplot as plt
-        plt.imshow(img)
-        plt.axis("off")
-        plt.show()
-        
-        print(img.min(), img.max(), img.mean())
 
-        print("Rendered wrist_cam frame:", img.shape, img.dtype)
