@@ -27,7 +27,7 @@ class Environment:
         self.substeps = int((1.0 / self.policy_hz) / self.model.opt.timestep) # Exactly 50 steps
         
         # position of robot while its searching for colors
-        self.pos_searching = np.array([0.0, -np.pi/8, -np.pi/2+0.5, np.pi/2+0.2, 0.0, 3/2])
+        self.pos_searching = np.array([0.0, -np.pi/2, 0.5, np.pi/2+0.2, 0.0, 3/2])
         # 3. Handle placeholders
         self.renderer = None
         self._video_frames = []
@@ -122,7 +122,15 @@ class Environment:
                 
         mujoco.mj_forward(self.model, self.data)
     
-    def run_chromatic_calibration(self, frame_bgr):
+    def run_chromatic_calibration(self, frame_bgr = None):
+        # If no frame was passed, grab a fresh one from the live camera stream
+        if frame_bgr is None:
+            raw_rgb = self.render_camera(camera_name='robotwrist')
+            if raw_rgb is None:
+                raise RuntimeError("Cannot calibrate: Failed to render camera stream.")
+            # Translate OpenGL layout to standard OpenCV BGR structure
+            frame_bgr = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR)
+            frame_bgr = cv2.flip(frame_bgr, 0)
         detections = detect_all(frame_bgr)
         # Clear out old calibrations to prevent caching dead states
         self.colorcalib = {}
@@ -133,7 +141,58 @@ class Environment:
                 "rgb": (r, g, b)
             }
         return self.colorcalib
-    
+    def cubes_set_pos_calib(self):
+        """Forces all workspace cubes into a tight, deterministic grid layout 
+        directly within the camera's overhead search frame for flawless calibration.
+        """
+        print("[Env] Setting up dedicated visual calibration grid for cubes...")
+        
+        # 1. Define a list of safe, high-visibility 3D coordinates (X, Y, Z)
+        # These coordinates are right in front of the arm's base, clear of shadows
+        calibration_grid = [
+            np.array([ 0.10, -0.05, 0.02], dtype=np.float32),  # Center Front
+            np.array([ 0.12, -0.05, 0.02], dtype=np.float32),  # Left Flank
+            np.array([ 0.14, -0.05, 0.02], dtype=np.float32),  # Right Flank
+            np.array([ 0.16, -0.05, 0.02], dtype=np.float32),  # Rear Left
+            np.array([ 0.18, -0.05, 0.02], dtype=np.float32),  # Rear Right
+            np.array([ 0.20, -0.05, 0.02], dtype=np.float32),
+        ]
+        
+        # 2. Iterate through the cubes defined in your MuJoCo model
+        # We look for bodies or joints matching your cube naming convention
+        cube_count = 0
+        for i in range(self.model.nbody):
+            body_name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, i)
+            
+            # Match names like "cube_red", "cube_blue", "red_cube", etc.
+            if body_name and "cube" in body_name.lower():
+                if cube_count >= len(calibration_grid):
+                    break
+                    
+                target_pos = calibration_grid[cube_count]
+                
+                # Look up the freejoint ID for this specific cube body
+                # Freejoints have 7 DoF in qpos (3 for 3D translation, 4 for quaternion rotation)
+                jnt_adr = self.model.body_jntadr[i]
+                if jnt_adr != -1 and self.model.jnt_type[jnt_adr] == mujoco.mjtJoint.mjJNT_FREE:
+                    qpos_adr = self.model.jnt_qposadr[jnt_adr]
+                    
+                    # Force the 3D position coordinates
+                    self.data.qpos[qpos_adr : qpos_adr + 3] = target_pos
+                    
+                    # Force a neutral, unrotated quaternion orientation
+                    self.data.qpos[qpos_adr + 3 : qpos_adr + 7] = np.array([1.0, 0.0, 0.0, 0.0])
+                    
+                    cube_count += 1
+                    print(f"  Placed '{body_name}' at calibration node: {target_pos}")
+
+        # 3. Flush coordinates through the forward kinematics engine to update the scene graph
+        mujoco.mj_forward(self.model, self.data)
+        
+        if self.viewer is not None:
+            self.viewer.sync()
+            
+        print(f"[Env] Visual calibration layout completed. {cube_count} cubes arranged.")
     def find_xy(self, color):
         # gets the robot into a default position, looks at the plane and
         # infers xy coordinates of given cube
@@ -146,144 +205,93 @@ class Environment:
             self.run_chromatic_calibration()
         self.cubexy = findxy_backend(self, color)
         
-    def getclose_to_cube(self):
-        """Deterministically moves the end-effector along a linear path to a point
+    def getclose_to_cube(self, approach_distance=0.05, gripper_action=-1.0):
+        """Computes the target position 5 cm away from the cube and uses 
 
-        exactly 5 cm away from the cube before the RL agent takes control.
+        the robot_get joint controller to execute a smooth approach.
         """
+        if self.cubexy is None:
+            raise ValueError("Cannot approach cube; self.cubexy is currently None. Run find_xy first.")
+
         gripper_site_name = "robotgripper"
         site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, gripper_site_name)
-        # 1. Get the current 3D position of the end-effector site
-        current_xyz = self.data.site_xpos[site_id].copy()
-        # 2. Define the exact 3D coordinate of the cube target on the table surface (Z=0)
-        cube_xyz = np.array([self.cube_xy[0], self.cube_xy[1], 0.0], dtype=np.float32)
         
-        # 3. Calculate the directional approach vector from current position to the cube
+        # 1. Capture the current 3D position of the end-effector site
+        current_xyz = self.data.site_xpos[site_id].copy()
+        
+        # 2. Define the exact 3D coordinate of the cube on the table surface (Z=0)
+        cube_xyz = np.array([self.cubexy[0], self.cubexy[1], 0.0], dtype=np.float32)
+        
+        # 3. Compute the approach vector pointing from the gripper to the cube
         vector_to_cube = cube_xyz - current_xyz
         distance_to_cube = np.linalg.norm(vector_to_cube)
+        
         if distance_to_cube == 0:
             raise ValueError("End-effector is already exactly at the cube's position.")
+            
         unit_vector = vector_to_cube / distance_to_cube
-        # 4. Compute the target stopping coordinate (5 cm away along that line)
-        target_xyz = cube_xyz - (unit_vector * 0.05)
-        # 5. Interpolate the path into small, numerically stable steps (e.g., 20 waypoints)
-        num_steps = 20
-        path_waypoints = np.linspace(current_xyz, target_xyz, num_steps + 1)[1:]
         
-        # Keep the gripper level by enforcing zero rotational deltas
-        rotational_deltas = np.zeros(3) 
+        # 4. Find the final 3D target stopping coordinate (e.g., 5 cm away along the vector)
+        target_xyz = cube_xyz - (unit_vector * approach_distance)
         
-        # 6. Step the robot along the linear path sequentially
-        for waypoint in path_waypoints:
-            # Re-verify live coordinates at the start of the sub-step
-            live_xyz = self.data.site_xpos[site_id].copy()
-            
-            # Calculate the small, safe translational delta for this step
-            dx_dy_dz = waypoint - live_xyz
-            
-            # Assemble the full 6-DoF delta vector expected by your internal IK solver
-            spatial_deltas = np.concatenate([dx_dy_dz, rotational_deltas])
-            
-            # Solve for the 5 active arm joints natively inside the class
-            target_arm_angles = self.ik_solver(spatial_deltas, site_name=gripper_site_name)
-            
-            # Build the 6-element actuator payload (keep the jaw jaw_command open at -1.0)
-            joint_action = np.zeros(6)
-            joint_action[:5] = target_arm_angles
-            joint_action[5] = -1.0 
-            
-            gripper_action = 0
-            
-            # Write directly to simulation memory and advance the scene
-            self.simulate_scene(joint_action, gripper_action)
-            
+        # 5. Compute the total spatial delta needed to reach that point
+        dx_dy_dz = target_xyz - current_xyz
+        rotational_deltas = np.zeros(3, dtype=np.float32) # Enforce a level orientation
+        spatial_deltas = np.concatenate([dx_dy_dz, rotational_deltas])
+        
+        # 6. Use Inverse Kinematics once to solve for the target joint posture
+        target_arm_angles = self.ik_solver(spatial_deltas, site_name=gripper_site_name)
+        
+        # 7. Delegate execution to your position controller
+        # This automatically interpolates the joint paths smoothly at a hardware-safe frequency
+        self.robot_get(target_arm_angles, gripper_action)
+        
+        # Return the verified physical coordinate of the end-effector
         final_xyz = self.data.site_xpos[site_id].copy()
         return final_xyz
         
-    def robot_get(self, target_joint_angles, gripper):
-        """Smoothly guides the arm to target_joint_angles using an interpolated 
-
-        trajectory profile combined with a discrete PID tracking loop.
+    def robot_get(self, target_joint_angles, gripper_action):
+        """Smoothly guides the arm joints to target_joint_angles at the real-world 
+        policy frequency (25 Hz) using your explicit simulate_scene signature.
         
-        target_joint_angles: np.ndarray or list of shape (5,) for the position joints
-        gripper: float value for the claw actuator channel (-1.0 to 1.0)
+        target_joint_angles: np.ndarray of shape (5,) for the position joints
+        gripper_action: float value specifying the claw target (-1.0 to 1.0)
         """
         target_joints = np.asarray(target_joint_angles, dtype=np.float32)
         
-        # 1. PID Tuning Coefficients for the 5 active positioning joints
-        # Stiffer gains on base/shoulder joints to counteract structural gravity loads
-        Kp = 0.1
-        Ki = 0.01
-        Kd = 0.0
+        # Maximum rotational speed allowed per policy step (approx 0.75 rad/s)
+        # This keeps the trajectory tracking realistic for real physical servos
+        max_step_size = 0.03  
         
-        # Time step per policy iteration (policy_hz = 25 -> dt = 0.04s)
-        dt = 1.0 / self.policy_hz  
-        
-        # Initialize historical error accumulation buffers
-        integral = np.zeros(5, dtype=np.float32)
-        last_error = np.zeros(5, dtype=np.float32)
-        
-        # Maximum rotational step size in radians per policy window to limit velocity
-        max_step_size = 0.5
-        
-        # 2. Map out a smooth reference trajectory from current posture to the goal
+        # 1. Read the current configuration from memory
         current_joints = self.data.qpos[:5].copy()
+        
+        # Calculate the maximum angular distance any single axis has to travel
         max_displacement = np.max(np.abs(target_joints - current_joints))
         
-        # Dynamically determine step iterations required based on safe speed limits
+        # If we are already practically at the target, execute and exit
+        if max_displacement < 1e-3:
+            self.simulate_scene(target_joints, gripper_action)
+            return
+            
+        # 2. Compute the exact number of 25 Hz steps needed to arrive safely
         num_steps = int(np.ceil(max_displacement / max_step_size))
-        num_steps = max(num_steps, 20)   # Enforce at least 20 steps for tracking resolution
-        num_steps = min(num_steps, 200)  # Cap upper bound to match your iteration limit
+        num_steps = max(num_steps, 10)  # Enforce a smooth interpolation profile
         
-        # Generate the linear waypoint setpoints in joint space
-        setpoints = np.linspace(current_joints, target_joints, num_steps + 1)[1:]
+        # Generate linear waypoint steps in joint space
+        trajectory_setpoints = np.linspace(current_joints, target_joints, num_steps + 1)[1:]
         
-        print(f"[PID Trajectory] Tracking path over {num_steps} setpoint intervals...")
+        print(f"[Sim-to-Real Trajectory] Moving to target configuration at {self.policy_hz} Hz across {num_steps} steps...")
         
-        # 3. Main Trajectory Tracking Control Loop
+        # 3. Step through the trajectory waypoints sequentially
         for step in range(num_steps):
-            current_setpoint = setpoints[step]
+            # Pass the 5-DoF waypoint and the gripper action directly into your function!
+            self.simulate_scene(trajectory_setpoints[step], gripper_action)
             
-            # Read the live physical configuration from the simulation
-            live_joints = self.data.qpos[:5].copy()
-            
-            # Calculate immediate tracking error against the moving waypoint
-            error = current_setpoint - live_joints
-            
-            # Update Integral with Anti-Windup Clamping to avoid exponential error buildup
-            integral += error * dt
-            integral = np.clip(integral, -1.0, 1.0)
-            
-            # Compute Derivative (rate of change of tracking error)
-            derivative = (error - last_error) / dt if step > 0 else np.zeros(5)
-            last_error = error.copy()
-            
-            # Accumulate terms to find the optimized tracking adjustment
-            pid_adjustment = (Kp * error) + (Ki * integral) + (Kd * derivative)
-            next_arm_target = current_setpoint + pid_adjustment
-            
-            # Write to controller buffers and advance the simulation scene
-            self.simulate_scene(next_arm_target, gripper)
-            
-        # 5. Final Trim Settle Loop (Ensures the arm hits the absolute goal within 0.001 rad)
-        live_joints = self.data.qpos[:5].copy()
-        final_error = target_joints - live_joints
-        settle_ticks = 0
-        
-        while np.max(np.abs(final_error)) > 0.001 and settle_ticks < 50:
-            live_joints = self.data.qpos[:5].copy()
-            error = target_joints - live_joints
-            
-            integral += error * dt
-            integral = np.clip(integral, -1.0, 1.0)
-            derivative = (error - last_error) / dt
-            last_error = error.copy()
-            
-            next_arm_target = target_joints + (Kp * error) + (Ki * integral) + (Kd * derivative)
-            self.simulate_scene(next_arm_target, gripper)
-            
-            final_error = target_joints - self.data.qpos[:5]
-            settle_ticks += 1
+        # Verify the physical final state settles within your tolerance bounds
+        final_physical_joints = self.data.qpos[:5].copy()
+        error = np.max(np.abs(target_joints - final_physical_joints))
+        print(f"[Trajectory Complete] Settle error: {error:.4f} rad.")
         
     def set_reset_state(self):
         # sets the reset state

@@ -15,11 +15,13 @@ def run_ten_episode_demo():
     print("==========================================================")
     
     # 1. Initialize the environment with active GUI tracking
-    env = Environment(render_scene=True, render_roboteye=False)
+    env = Environment(render_scene=True, render_roboteye=True)
     
     # Define our search target configurations
     TARGET_COLOR = "blue"
-    
+    env.cubes_set_pos_calib()
+    env.robot_get(env.pos_searching[:5],env.pos_searching[5])
+    env.run_chromatic_calibration()
     
     # Give the passive graphics thread a quick window to load and scale
     time.sleep(1.0)
