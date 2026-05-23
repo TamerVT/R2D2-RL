@@ -5,9 +5,8 @@ import cv2
 from calibrate_colors import detect_all
 
 def findxy_backend(self, target_color: str, use_real_camera: bool = False) -> np.ndarray:
-    """Closed-loop visual servoing tracking system that moves the arm smoothly
-
-    using the environment's position-based controller.
+    """Closed-loop visual servoing tracking system. 
+    Advances the simulation step-by-step to dynamically track and center a target cube.
     """
     FRAME_CENTER_X = 320
     FRAME_CENTER_Y = 240
@@ -31,7 +30,7 @@ def findxy_backend(self, target_color: str, use_real_camera: bool = False) -> np
     
     try:
         aligned = False
-        max_steps = 100
+        max_steps = 150
         step_count = 0
 
         while not aligned and step_count < max_steps:
@@ -40,14 +39,13 @@ def findxy_backend(self, target_color: str, use_real_camera: bool = False) -> np
                 if not ret:
                     continue
             else:
-                # Capture the camera array using your native method
-                raw_rgb = self.render_camera(camera_name='robotwrist')
+                # Capture the camera array usingnative method
+                raw_rgb = self.Cam_color_corrected()
                 if raw_rgb is None:
                     continue
                 frame = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR)
                 frame = cv2.flip(frame, 0)
 
-            # Isolate color blobs using your friend's script
             detections = detect_all(frame)
             
             target_centroid = None
@@ -56,19 +54,13 @@ def findxy_backend(self, target_color: str, use_real_camera: bool = False) -> np
                     target_centroid = centroid
                     break
 
+            # Handle target loss safely without crashing or freezing
             if target_centroid is None:
                 step_count += 1
                 print(f"  [Visual Servoing] Step {step_count}: Target '{target_color}' lost! Holding posture...")
-                
-                # FIX: Read where the joints physically are right now
-                hold_joints = self.data.qpos[:5].copy()
-                
-                # Force the robot to actively hold this stance at 25 Hz 
-                # This keeps the motors engaged so gravity doesn't drop the arm!
-                self.robot_get(hold_joints, gripper_action=-1.0)
-                
-                # Give the simulator a tiny temporal window to let objects settle
-                time.sleep(0.04) 
+                # Hold the current actuator targets stationary for one policy frame
+                current_ctrl_targets = self.data.ctrl[:5].copy()
+                self.simulate_scene(current_ctrl_targets, gripper_action=-1.0)
                 continue
 
             cx, cy = target_centroid
@@ -90,9 +82,11 @@ def findxy_backend(self, target_color: str, use_real_camera: bool = False) -> np
             # Shoulder Lift (joint 1) corrects vertical Y error
             next_joints[1] += error_y * KP  
 
-            # 3. Use your robust, real-world trajectory tracking method!
-            # Keeps the gripper open (-1.0) while centering over the block
-            self.robot_get(next_joints, gripper_action=-1.0)
+            # 3. FIX: Bypass the blocking robot_get loop!
+            # Directly pass the newly adjusted joint targets to the actuators.
+            # This advances the physics simulation by exactly 0.04s, moving the arm smoothly
+            # while keeping the script completely fluid and responsive.
+            self.simulate_scene(next_joints, gripper_action=-1.0)
             
             step_count += 1
             

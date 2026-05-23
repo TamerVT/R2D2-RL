@@ -70,7 +70,9 @@ def detect_all(frame_bgr: np.ndarray) -> list[Detection]:
         cx = int(M["m10"] / M["m00"])
         cy = int(M["m01"] / M["m00"])
         cx = min(max(cx, 0), fw - 1)
-        cy = min(max(cy, 0), fh - 1)
+        cy = min(max(cy, 0), fh - 1) # shoudl not be required as any
+        
+        print(cx, cy)
 
         b_val, g_val, r_val = frame_bgr[cy, cx]
         results.append((label, (cx, cy), int(r_val), int(g_val), int(b_val)))

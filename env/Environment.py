@@ -11,10 +11,10 @@ import numpy as np
 import copy
 import cv2
 
-from Env_utils import randomize_lights_method
-from Cube_utils import randomize_cube_positions_method
+from UTIL_env import randomize_lights_method
+from UTIL_env import randomize_cube_positions_method
 from calibrate_colors import detect_all
-from vision_utils import findxy_backend
+from UTIL_vision import findxy_backend
 
 class Environment:
     def __init__(self, render_scene = False, render_roboteye = False):
@@ -27,7 +27,7 @@ class Environment:
         self.substeps = int((1.0 / self.policy_hz) / self.model.opt.timestep) # Exactly 50 steps
         
         # position of robot while its searching for colors
-        self.pos_searching = np.array([0.0, -np.pi/2, 0.5, np.pi/2+0.2, 0.0, 3/2])
+        self.pos_searching = np.array([0.0, -0.5, 0.2, 1.6, 0.0, 1.7])
         # 3. Handle placeholders
         self.renderer = None
         self._video_frames = []
@@ -122,25 +122,54 @@ class Environment:
                 
         mujoco.mj_forward(self.model, self.data)
     
-    def run_chromatic_calibration(self, frame_bgr = None):
-        # If no frame was passed, grab a fresh one from the live camera stream
+    def run_chromatic_calibration(self, frame_bgr=None):
         if frame_bgr is None:
             raw_rgb = self.render_camera(camera_name='robotwrist')
             if raw_rgb is None:
                 raise RuntimeError("Cannot calibrate: Failed to render camera stream.")
-            # Translate OpenGL layout to standard OpenCV BGR structure
             frame_bgr = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR)
             frame_bgr = cv2.flip(frame_bgr, 0)
+        IDEAL_TARGETS = {
+            "red":    [255, 0, 0],
+            "green":  [0, 255, 0],
+            "blue":   [0, 0, 255],
+            "orange": [255, 127, 0],
+            "yellow": [255, 255, 0],
+            "purple": [127, 0, 255]
+        }
         detections = detect_all(frame_bgr)
-        # Clear out old calibrations to prevent caching dead states
-        self.colorcalib = {}
-        # Re-map the detections list into a clean dictionary structure
+        source_colors = []
+        target_colors = []
+        
+        # 2. Gather pairs of what the camera sees vs. what it SHOULD see
         for label, centroid, r, g, b in detections:
-            self.colorcalib[label] = {
-                "centroid": centroid,
-                "rgb": (r, g, b)
-            }
-        return self.colorcalib
+            if label in IDEAL_TARGETS:
+                source_colors.append([r, g, b])
+                target_colors.append(IDEAL_TARGETS[label])
+
+        # Default fallback: Identity matrix if calibration fails or cubes are missing
+        self.color_correction_matrix = np.array([[1, 0, 0, 0],
+                                                 [0, 1, 0, 0],
+                                                 [0, 0, 1, 0]], dtype=np.float32)
+
+        # 3. Solve for the transformation matrix using Least-Squares regression
+        if len(source_colors) >= 3: # We need at least 3 colors to calculate a reliable 3D skew
+            # Construct design matrix [R, G, B, 1] to handle offsets cleanly
+            X = np.hstack([np.array(source_colors), np.ones((len(source_colors), 1))])
+            Y = np.array(target_colors)
+            
+            # Solve: X * M^T = Y  =>  M^T = pinv(X) * Y
+            M_T, _, _, _ = np.linalg.lstsq(X, Y, rcond=None)
+            self.color_correction_matrix = M_T.T
+            print("[Calibration] Color standardization matrix successfully computed!")
+        else:
+            print("[Warning] Too few cubes detected for calibration mapping. Using raw pass-through.") 
+        self.colorcalib = detections
+        return detections
+    
+    
+    
+    
     def cubes_set_pos_calib(self):
         """Forces all workspace cubes into a tight, deterministic grid layout 
         directly within the camera's overhead search frame for flawless calibration.
@@ -192,7 +221,7 @@ class Environment:
         if self.viewer is not None:
             self.viewer.sync()
             
-        print(f"[Env] Visual calibration layout completed. {cube_count} cubes arranged.")
+            
     def find_xy(self, color):
         # gets the robot into a default position, looks at the plane and
         # infers xy coordinates of given cube
@@ -202,7 +231,7 @@ class Environment:
         print(self.pos_searching)
         self.robot_get(self.pos_searching[:5], self.pos_searching[5])
         if self.colorcalib == False:
-            self.run_chromatic_calibration()
+            self.colorcalib = self.run_chromatic_calibration()
         self.cubexy = findxy_backend(self, color)
         
     def getclose_to_cube(self, approach_distance=0.05, gripper_action=-1.0):
@@ -251,47 +280,24 @@ class Environment:
         return final_xyz
         
     def robot_get(self, target_joint_angles, gripper_action):
-        """Smoothly guides the arm joints to target_joint_angles at the real-world 
-        policy frequency (25 Hz) using your explicit simulate_scene signature.
-        
-        target_joint_angles: np.ndarray of shape (5,) for the position joints
-        gripper_action: float value specifying the claw target (-1.0 to 1.0)
+        """Directly commands the actuators to the target positions, letting the 
+
+        internal position-servos handle the physical transition smoothly.
         """
+        # 1. Cast target coordinates to the correct type
         target_joints = np.asarray(target_joint_angles, dtype=np.float32)
+        print('getting:', target_joints)
         
-        # Maximum rotational speed allowed per policy step (approx 0.75 rad/s)
-        # This keeps the trajectory tracking realistic for real physical servos
-        max_step_size = 0.03  
-        
-        # 1. Read the current configuration from memory
-        current_joints = self.data.qpos[:5].copy()
-        
-        # Calculate the maximum angular distance any single axis has to travel
-        max_displacement = np.max(np.abs(target_joints - current_joints))
-        
-        # If we are already practically at the target, execute and exit
-        if max_displacement < 1e-3:
+        current_physical_joints = self.data.qpos[:5].copy()
+        joint_error = np.abs(target_joints - current_physical_joints)
+        max_steps = 20
+        step = 0
+        start = 42
+        end = start + 5
+        while np.max(joint_error) > 0.01 and step < max_steps:
             self.simulate_scene(target_joints, gripper_action)
-            return
-            
-        # 2. Compute the exact number of 25 Hz steps needed to arrive safely
-        num_steps = int(np.ceil(max_displacement / max_step_size))
-        num_steps = max(num_steps, 10)  # Enforce a smooth interpolation profile
-        
-        # Generate linear waypoint steps in joint space
-        trajectory_setpoints = np.linspace(current_joints, target_joints, num_steps + 1)[1:]
-        
-        print(f"[Sim-to-Real Trajectory] Moving to target configuration at {self.policy_hz} Hz across {num_steps} steps...")
-        
-        # 3. Step through the trajectory waypoints sequentially
-        for step in range(num_steps):
-            # Pass the 5-DoF waypoint and the gripper action directly into your function!
-            self.simulate_scene(trajectory_setpoints[step], gripper_action)
-            
-        # Verify the physical final state settles within your tolerance bounds
-        final_physical_joints = self.data.qpos[:5].copy()
-        error = np.max(np.abs(target_joints - final_physical_joints))
-        print(f"[Trajectory Complete] Settle error: {error:.4f} rad.")
+            joint_error = np.abs(target_joints - self.data.qpos[42:47])
+            step+=1    
         
     def set_reset_state(self):
         # sets the reset state
@@ -344,7 +350,7 @@ class Environment:
         self.recording = True
         print("[Video] Recording engaged. Frames will be captured until the next scene reset.")
         
-    def Cam_color_correction(self):
+    def Cam_color_corrected(self):
         # preprocesses the image before passing to NN for better abstraction
         # 1. Fetch the raw RGB array from the scene graph
         raw_rgb = self.render_camera(camera_name='robotwrist')
