@@ -2,6 +2,13 @@
 import time
 import numpy as np
 import mujoco
+from pathlib import Path
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.append(str(PROJECT_ROOT))
 
 def randomize_lights_method(self, n_lights: int = 3):
     """Procedural domain randomization for scene lighting.

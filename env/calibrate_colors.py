@@ -6,6 +6,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.append(str(PROJECT_ROOT))
+
 "to detect run in the terminal python calibrate_colors.py --device"
 "to save the detected colors to json file press S and to quit the instance Q"
 

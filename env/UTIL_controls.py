@@ -6,6 +6,13 @@ Created on Thu May 21 23:12:04 2026
 """
 import numpy as np
 import mujoco
+from pathlib import Path
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.append(str(PROJECT_ROOT))
 
 def compute_full_6dof_ik(
     model: mujoco.MjModel, 

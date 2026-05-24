@@ -5,16 +5,19 @@ Created on Thu May 21 18:58:56 2026
 @author: felix
 """
 
-from env_factory import build_so101_env
 import mujoco
 import numpy as np
 import copy
 import cv2
+from pathlib import Path
 
-from UTIL_env import randomize_lights_method
-from UTIL_env import randomize_cube_positions_method
-from calibrate_colors import detect_all
-from UTIL_vision import findxy_backend
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent
+from env.UTIL_env import randomize_lights_method
+from env.UTIL_cube import randomize_cube_positions_method
+from env.calibrate_colors import detect_all
+from env.UTIL_vision import findxy_backend
+from env.env_factory import build_so101_env
 
 class Environment:
     def __init__(self, render_scene = False, render_roboteye = False):
@@ -30,9 +33,11 @@ class Environment:
         self.pos_searching = np.array([0.0, -0.5, 0.2, 1.6, 0.0, 1.7])
         # 3. Handle placeholders
         self.renderer = None
+        self.viewer = None
         self._video_frames = []
         self.recording = False
         self.reset_data_snapshot  = None
+        self.after_scan = np.array([ 0.0, -1.6, 0.8, 1.6,  0.0])
         
         # visual processing
         self.calib_solors = None
@@ -213,7 +218,6 @@ class Environment:
                     self.data.qpos[qpos_adr + 3 : qpos_adr + 7] = np.array([1.0, 0.0, 0.0, 0.0])
                     
                     cube_count += 1
-                    print(f"  Placed '{body_name}' at calibration node: {target_pos}")
 
         # 3. Flush coordinates through the forward kinematics engine to update the scene graph
         mujoco.mj_forward(self.model, self.data)
@@ -225,58 +229,101 @@ class Environment:
     def find_xy(self, color):
         # gets the robot into a default position, looks at the plane and
         # infers xy coordinates of given cube
-        if color not in self.colors:
-            print('Invalid Color')
-            return None
-        print(self.pos_searching)
-        self.robot_get(self.pos_searching[:5], self.pos_searching[5])
-        if self.colorcalib == False:
-            self.colorcalib = self.run_chromatic_calibration()
-        self.cubexy = findxy_backend(self, color)
+        # if color not in self.colors:
+        #     print('Invalid Color')
+        #     return None
+        # print(self.pos_searching)
+        # self.robot_get(self.pos_searching[:5], self.pos_searching[5])
+        # if self.colorcalib == False:
+        #     self.colorcalib = self.run_chromatic_calibration()
+        # self.cubexy = findxy_backend(self, color)
         
-    def getclose_to_cube(self, approach_distance=0.05, gripper_action=-1.0):
-        """Computes the target position 5 cm away from the cube and uses 
+        body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, 'blue_cube_body')
+        ground_truth_xyz = self.data.xpos[body_id].copy()
+        
+        self.cubexy = ground_truth_xyz[:2]
 
-        the robot_get joint controller to execute a smooth approach.
+
+    def getclose_to_cube(self, radius=0.05, gripper_action=-1.0):
+        """Finds the optimal pre-grasp pose on a 5cm upper hemisphere around the cube,
+        holding the wrist roll axis completely frozen to optimize pure 3D positioning.
         """
         if self.cubexy is None:
-            raise ValueError("Cannot approach cube; self.cubexy is currently None. Run find_xy first.")
+            raise ValueError("Cannot approach cube; self.cubexy is None. Run find_xy first.")
 
-        gripper_site_name = "robotgripper"
+        cube_center = np.array([self.cubexy[0], self.cubexy[1], 0.01], dtype=np.float32)
+        
+        gripper_site_name = "robotgripper" 
         site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, gripper_site_name)
+
+        best_joint_angles = None
+        min_cost = float('inf')
         
-        # 1. Capture the current 3D position of the end-effector site
-        current_xyz = self.data.site_xpos[site_id].copy()
+        try:
+            jaw_qpos_adr = self.model.joint("robot6").qposadr[0]
+            start = jaw_qpos_adr - 5
+        except Exception:
+            start = 42
         
-        # 2. Define the exact 3D coordinate of the cube on the table surface (Z=0)
-        cube_xyz = np.array([self.cubexy[0], self.cubexy[1], 0.0], dtype=np.float32)
+        original_qpos = self.data.qpos.copy()
+        current_joints = original_qpos[start : start + 5].copy()
+
+        # Define grid search angles across the upper hemisphere dome
+        azimuth_samples = np.linspace(0, 2 * np.pi, 16)
+        elevation_samples = np.linspace(0.4, np.pi / 2, 5)
+
+        print("[Approach Optimization] Running 4-DoF search with locked roll axis...")
+
+        for theta in azimuth_samples:
+            for phi in elevation_samples:
+                # Calculate the 3D target coordinate on the 5cm shell
+                dx = radius * np.cos(theta) * np.sin(phi)
+                dy = radius * np.sin(theta) * np.sin(phi)
+                dz = radius * np.cos(phi)
+                candidate_pos = cube_center + np.array([dx, dy, dz], dtype=np.float32)
+                
+                try:
+                    self.data.qpos[:] = original_qpos
+                    mujoco.mj_forward(self.model, self.data)
+
+                    # Solve positioning using only the legal 4-DoF chain
+                    candidate_joints, spatial_error = self.ik_solver_4dof_locked_roll(
+                        candidate_pos, 
+                        site_name=gripper_site_name
+                    )
+
+                    # Filter unfeasible positions that the arm physically can't stretch to reach
+                    if spatial_error > 0.005:
+                        continue
+
+                    # Selection Cost: Prioritize minimal joint travel from current posture
+                    joint_delta = np.sum(np.abs(candidate_joints - current_joints))
+                    total_cost = (spatial_error * 100.0) + joint_delta
+                    
+                    if total_cost < min_cost:
+                        min_cost = total_cost
+                        best_joint_angles = candidate_joints.copy()
+                        
+                except (np.linalg.LinAlgError, ValueError):
+                    continue
+
+        self.data.qpos[:] = original_qpos
+        mujoco.mj_forward(self.model, self.data)
+
+        if best_joint_angles is None:
+            raise RuntimeError("Approach Optimization failed: No valid 4-DoF positions reached the hemisphere.")
+
+        print(f"[Approach Optimization] Target posture verified! Minimal Cost: {min_cost:.4f}")
+        print(f"Executing Configuration: {best_joint_angles}")
         
-        # 3. Compute the approach vector pointing from the gripper to the cube
-        vector_to_cube = cube_xyz - current_xyz
-        distance_to_cube = np.linalg.norm(vector_to_cube)
-        
-        if distance_to_cube == 0:
-            raise ValueError("End-effector is already exactly at the cube's position.")
+        # Deploy targets to tracking loop
+        self.robot_get(best_joint_angles, gripper_action)
+        for _ in range(20):
+            self.simulate_scene(best_joint_angles, gripper_action)
             
-        unit_vector = vector_to_cube / distance_to_cube
-        
-        # 4. Find the final 3D target stopping coordinate (e.g., 5 cm away along the vector)
-        target_xyz = cube_xyz - (unit_vector * approach_distance)
-        
-        # 5. Compute the total spatial delta needed to reach that point
-        dx_dy_dz = target_xyz - current_xyz
-        rotational_deltas = np.zeros(3, dtype=np.float32) # Enforce a level orientation
-        spatial_deltas = np.concatenate([dx_dy_dz, rotational_deltas])
-        
-        # 6. Use Inverse Kinematics once to solve for the target joint posture
-        target_arm_angles = self.ik_solver(spatial_deltas, site_name=gripper_site_name)
-        
-        # 7. Delegate execution to your position controller
-        # This automatically interpolates the joint paths smoothly at a hardware-safe frequency
-        self.robot_get(target_arm_angles, gripper_action)
-        
-        # Return the verified physical coordinate of the end-effector
         final_xyz = self.data.site_xpos[site_id].copy()
+        print(f"[Approach Success] Gripper deployed to position: {final_xyz}")
+        
         return final_xyz
         
     def robot_get(self, target_joint_angles, gripper_action):
@@ -286,7 +333,6 @@ class Environment:
         """
         # 1. Cast target coordinates to the correct type
         target_joints = np.asarray(target_joint_angles, dtype=np.float32)
-        print('getting:', target_joints)
         
         current_physical_joints = self.data.qpos[:5].copy()
         joint_error = np.abs(target_joints - current_physical_joints)
@@ -320,29 +366,168 @@ class Environment:
         if self.viewer is not None:
             self.viewer.sync()
         return self._get_obs()
-        
-    def ik_solver(self, spatial_deltas, site_name = "robotgripper"):
-        # 1. Look up our operational tracking site pointer inside the compiled XML tree
+    
+    
+    def ik_solver_4dof_locked_roll(self, target_xyz, site_name="robotgripper", max_iter=60, tol=0.002):
+        """Computes joint angles to reach a target 3D position using only the 
+        first 4 joints (robot1-robot4), keeping the robot5 roll axis frozen at 0.
+        """
         site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, site_name)
-        # 2. Allocate C-memory buffer blocks for full spatial math
-        jac_translate = np.zeros((3, self.model.nv))
-        jac_rotate    = np.zeros((3, self.model.nv))
-        # Extract live translational and rotational Jacobians from physics memory
-        mujoco.mj_jacSite(self.model, self.data, jac_translate, jac_rotate, site_id)
-        # Stack translation and rotation to form the full 6xNV spatial Jacobian
-        jac_full = np.vstack((jac_translate, jac_rotate))
-        # 3. Isolate the first 5 columns matching your active position arm joints (excludes the jaw)
-        J = jac_full[:, :5]
-        # 4. Damped Least Squares (DLS) Pseudo-Inverse to handle singularities smoothly
-        # Form: J_pinv = J.T * inv(J * J.T + lambda^2 * I)
-        damping = 0.01
-        J_pseudo_inverse = J.T @ np.linalg.inv(J @ J.T + damping * np.eye(6))
-        # 5. Compute the required joint angle adjustments (dq = J_pinv * dx)
-        joint_deltas = J_pseudo_inverse @ spatial_deltas
-        # 6. Accumulate the updates onto the current physical joint state positions
-        current_qpos = self.data.qpos[:5]
-        target_qpos = current_qpos + joint_deltas
-        return target_qpos
+        
+        try:
+            jaw_dof_adr = self.model.joint("robot6").dofadr[0]
+            dof_start = jaw_dof_adr - 5
+            jaw_qpos_adr = self.model.joint("robot6").qposadr[0]
+            start = jaw_qpos_adr - 5
+        except Exception:
+            dof_start = 36
+            start = 42
+            
+        original_qpos = self.data.qpos.copy()
+        current_q = original_qpos[start : start + 5].copy()
+        
+        # Fetch physical ranges for only the first 4 active joints
+        joint_ranges = np.zeros((4, 2))
+        for i in range(4):
+            jnt_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, f"robot{i+1}")
+            joint_ranges[i] = self.model.jnt_range[jnt_id]
+            
+        damping = 0.02
+        
+        for step in range(max_iter):
+            # Enforce the locked rotation: robot5 (index 4) is frozen dead at 0.0
+            current_q[4] = 0.0
+            
+            self.data.qpos[start : start + 5] = current_q
+            mujoco.mj_fwdPosition(self.model, self.data)
+            
+            current_xyz = self.data.site_xpos[site_id].copy()
+            pos_error = target_xyz - current_xyz
+            
+            # If the gripper site hits the 3D target point within millimeter tolerance, stop
+            if np.linalg.norm(pos_error) < tol:
+                break
+                
+            # Extract standard translational Jacobian
+            jac_translate = np.zeros((3, self.model.nv))
+            jac_rotate    = np.zeros((3, self.model.nv))
+            mujoco.mj_jacSite(self.model, self.data, jac_translate, jac_rotate, site_id)
+            
+            # CRITICAL SLICE: Extract only the first 4 columns (robot1, robot2, robot3, robot4)
+            J = jac_translate[:, dof_start : dof_start + 4]
+            
+            # Solve the 3x4 system using Moore-Penrose pseudo-inverse
+            J_pseudo_inverse = J.T @ np.linalg.inv(J @ J.T + damping * np.eye(3))
+            delta_q = J_pseudo_inverse @ pos_error
+            
+            # Update only the 4 active positioning joints
+            current_q[:4] += delta_q
+            current_q[:4] = np.clip(current_q[:4], joint_ranges[:, 0], joint_ranges[:, 1])
+
+        # Force final lock validation
+        current_q[4] = 0.0
+
+        # Calculate true final positioning error
+        self.data.qpos[start : start + 5] = current_q
+        mujoco.mj_fwdPosition(self.model, self.data)
+        final_xyz = self.data.site_xpos[site_id].copy()
+        spatial_error = float(np.linalg.norm(target_xyz - final_xyz))
+
+        self.data.qpos[:] = original_qpos
+        mujoco.mj_forward(self.model, self.data)
+        
+        return current_q, spatial_error
+    
+    def ik_solver_6dof(self, target_pose, site_name="robotgripper", max_iter=60, tol=0.005):
+        """Iterative 6-DoF Inverse Kinematics with Box-Constrained Joint Limits.
+        Clamps joint angles inside the iteration loop to prevent limits violation.
+        """
+        site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, site_name)
+        
+        target_xyz = target_pose[:3]
+        global_target_quat = target_pose[3:] 
+        
+        try:
+            jaw_dof_adr = self.model.joint("robot6").dofadr[0]
+            dof_start = jaw_dof_adr - 5
+            jaw_qpos_adr = self.model.joint("robot6").qposadr[0]
+            start = jaw_qpos_adr - 5
+        except Exception:
+            dof_start = getattr(self, 'arm_dof_start', 36)
+            start = getattr(self, 'arm_qpos_start', 42)
+            
+        original_qpos = self.data.qpos.copy()
+        current_q = original_qpos[start : start + 5].copy()
+        
+        # Fetch the true physical limits defined in your MuJoCo XML for joints robot1-robot5
+        # This prevents hardcoding 3.14 if your joints have tighter restrictions (like robot2/robot3)
+        joint_ranges = np.zeros((5, 2))
+        for i in range(5):
+            jnt_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, f"robot{i+1}")
+            joint_ranges[i] = self.model.jnt_range[jnt_id]
+        
+        pos_weight = 20.0 
+        rot_weight = 0.000001  
+        damping = 0.05
+        
+        for step in range(max_iter):
+            self.data.qpos[start : start + 5] = current_q
+            mujoco.mj_fwdPosition(self.model, self.data)
+            
+            current_xyz = self.data.site_xpos[site_id].copy()
+            current_quat = np.zeros(4)
+            site_xmat = self.data.site_xmat[site_id].reshape(3, 3)
+            mujoco.mju_mat2Quat(current_quat, site_xmat.flatten())
+            
+            pos_error = target_xyz - current_xyz
+            rot_error = np.zeros(3)
+            mujoco.mju_subQuat(rot_error, global_target_quat, current_quat)
+            
+            if np.linalg.norm(pos_error) < tol:
+                break
+                
+            weighted_deltas = np.concatenate([pos_error * pos_weight, rot_error * rot_weight])
+            
+            jac_translate = np.zeros((3, self.model.nv))
+            jac_rotate    = np.zeros((3, self.model.nv))
+            mujoco.mj_jacSite(self.model, self.data, jac_translate, jac_rotate, site_id)
+            
+            J_pos = jac_translate[:, dof_start : dof_start + 5] * pos_weight
+            J_rot = jac_rotate[:, dof_start : dof_start + 5] * rot_weight
+            J_weighted = np.vstack((J_pos, J_rot))
+            
+            J_pseudo_inverse = np.linalg.inv(J_weighted.T @ J_weighted + damping * np.eye(5)) @ J_weighted.T
+            delta_q = J_pseudo_inverse @ weighted_deltas
+            
+            # Update the joint positions
+            current_q += delta_q
+            
+            # CRITICAL FIX: Clamp joints immediately to their physical XML limits.
+            # This cuts off wind-up and forces the solver to adapt to legal angles.
+            current_q = np.clip(current_q, joint_ranges[:, 0], joint_ranges[:, 1])
+
+        # Final evaluation pass
+        self.data.qpos[start : start + 5] = current_q
+        mujoco.mj_fwdPosition(self.model, self.data)
+        
+        final_xyz = self.data.site_xpos[site_id].copy()
+        final_xmat = self.data.site_xmat[site_id].reshape(3, 3)
+        final_quat = np.zeros(4)
+        mujoco.mju_mat2Quat(final_quat, final_xmat.flatten())
+        
+        residual_pos_vector = target_xyz - final_xyz
+        residual_rot_vector = np.zeros(3)
+        mujoco.mju_subQuat(residual_rot_vector, global_target_quat, final_quat)
+        
+        residual = {
+            "position_error_m": float(np.linalg.norm(residual_pos_vector)),
+            "rotation_error_rad": float(np.linalg.norm(residual_rot_vector))
+        }
+
+        self.data.qpos[:] = original_qpos
+        mujoco.mj_forward(self.model, self.data)
+        
+        return current_q, residual
         
     def record_video(self):
         # records a video until the next reset

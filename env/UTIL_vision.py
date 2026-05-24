@@ -1,105 +1,92 @@
 # env/vision_utils.py
-import time
 import numpy as np
 import cv2
-from calibrate_colors import detect_all
+from pathlib import Path
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.append(str(PROJECT_ROOT))
+
+# Import your friend's accurate detection and localization tools
+from env.UTIL_vision_cube_detector import detect_colored_cubes
+from env.UTIL_vision_multiview_cube_localizer import map_detections_to_table_candidates, cluster_multiview_candidates, WorkspaceBounds
+from env.UTIL_vision_coordinate_transform import cube_table_xy_to_coarse_pregrasp_ee_xy
 
 def findxy_backend(self, target_color: str, use_real_camera: bool = False) -> np.ndarray:
-    """Closed-loop visual servoing tracking system. 
-    Advances the simulation step-by-step to dynamically track and center a target cube.
-    """
-    FRAME_CENTER_X = 320
-    FRAME_CENTER_Y = 240
-    ALIGNMENT_THRESHOLD = 3   # Radii tolerance in pixels
-    KP = 0.0003              # Proportional gain for small angular corrections
-
-    cap = None
-    if use_real_camera:
-        cap = cv2.VideoCapture(0)
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-        if not cap.isOpened():
-            raise RuntimeError("Could not open video capture device for alignment.")
-        for _ in range(5):
-            cap.read()
-    else:
-        if getattr(self, 'renderer', None) is None:
-            self.make_renderer()
-
-    print(f"[Visual Servoing] Control loop engaged for target: '{target_color}'")
+    """Multi-view analytical projection and clustering system.
     
-    try:
-        aligned = False
-        max_steps = 150
-        step_count = 0
+    Replaces visual servoing by visiting static scanning poses, projecting 
+    detections via homography, and fusing results for high accuracy.
+    """
+    if use_real_camera:
+        raise NotImplementedError("Real-world camera pipeline is currently offline.")
 
-        while not aligned and step_count < max_steps:
-            if use_real_camera:
-                ret, frame = cap.read()
-                if not ret:
-                    continue
-            else:
-                # Capture the camera array usingnative method
-                raw_rgb = self.Cam_color_corrected()
-                if raw_rgb is None:
-                    continue
-                frame = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR)
-                frame = cv2.flip(frame, 0)
+    # Paths where calibration matrices live
+    calibration_dir = Path("~/RL_Proj/calibration").expanduser()
+    workspace_bounds = WorkspaceBounds()
+    
+    # Standard multi-view scanning joint targets
+    scan_poses = {
+        "center": np.array([ 0.0, -1.6, 0.8, 1.6,  0.0], dtype=np.float32),
+        "left":   np.array([-0.4, -1.5, 0.7, 1.6,  0.2], dtype=np.float32),
+        "right":  np.array([ 0.4, -1.5, 0.7, 1.6, -0.2], dtype=np.float32)
+    }
 
-            detections = detect_all(frame)
-            
-            target_centroid = None
-            for label, centroid, _, _, _ in detections:
-                if label == target_color:
-                    target_centroid = centroid
-                    break
+    print(f"[Vision Backend] Engaging multi-view localization scan for: '{target_color}'")
+    all_valid_candidates = []
 
-            # Handle target loss safely without crashing or freezing
-            if target_centroid is None:
-                step_count += 1
-                print(f"  [Visual Servoing] Step {step_count}: Target '{target_color}' lost! Holding posture...")
-                # Hold the current actuator targets stationary for one policy frame
-                current_ctrl_targets = self.data.ctrl[:5].copy()
-                self.simulate_scene(current_ctrl_targets, gripper_action=-1.0)
-                continue
-
-            cx, cy = target_centroid
-            error_x = cx - FRAME_CENTER_X
-            error_y = cy - FRAME_CENTER_Y
-
-            # Check if target is centered within our pixel threshold
-            if abs(error_x) <= ALIGNMENT_THRESHOLD and abs(error_y) <= ALIGNMENT_THRESHOLD:
-                print(f"[Visual Servoing] Target centered successfully in {step_count} steps!")
-                aligned = True
-                break
-
-            # 1. Read the clean physical joint angles currently in the scene
-            next_joints = self.data.qpos[:5].copy()
-            
-            # 2. Compute small joint-space corrections based on screen errors
-            # Base Pan (joint 0) corrects lateral X error
-            next_joints[0] -= error_x * KP  
-            # Shoulder Lift (joint 1) corrects vertical Y error
-            next_joints[1] += error_y * KP  
-
-            # 3. FIX: Bypass the blocking robot_get loop!
-            # Directly pass the newly adjusted joint targets to the actuators.
-            # This advances the physics simulation by exactly 0.04s, moving the arm smoothly
-            # while keeping the script completely fluid and responsive.
-            self.simulate_scene(next_joints, gripper_action=-1.0)
-            
-            step_count += 1
-            
-        if not aligned:
-            raise RuntimeError(f"Visual servoing tracking failed to converge on '{target_color}'.")
-
-        # Extract coordinates from the finalized scene graph
-        wrist_id = self.model.body("robotwrist").id
-        inferred_x = float(self.data.xpos[wrist_id][0])
-        inferred_y = float(self.data.xpos[wrist_id][1])
+    # Iterate through each vantage point
+    for pose_name, joint_targets in scan_poses.items():
+        # 1. Command the arm to travel to the static vantage point safely
+        self.robot_get(joint_targets, gripper_action=-1.0)
         
-        return np.array([inferred_x, inferred_y])
+        # 2. Grab the color-corrected frame from the environment
+        image_rgb = self.Cam_color_corrected()
+        if image_rgb is None:
+            continue
+            
+        # 3. Load the corresponding 3x3 homography matrix for this pose
+        homography_path = calibration_dir / f"homography_{pose_name}.npy"
+        if not homography_path.exists():
+            raise FileNotFoundError(f"Missing homography calibration file: {homography_path}")
+        H_image_to_table = np.load(homography_path).astype(np.float64)
 
-    finally:
-        if cap is not None:
-            cap.release()
+        # 4. Use their detector to find the target color candidates
+        detections, _ = detect_colored_cubes(
+            image_rgb,
+            target_color=target_color
+        )
+
+        # 5. Transform pixels to table coordinates using their matrix mapping
+        candidates = map_detections_to_table_candidates(
+            pose_name=pose_name,
+            detections=detections,
+            H_image_to_table=H_image_to_table,
+            workspace_bounds=workspace_bounds
+        )
+
+        # Collect only the points that land inside your workspace boundaries
+        valid_candidates = [c for c in candidates if c["inside_workspace"]]
+        all_valid_candidates.extend(valid_candidates)
+
+    # 6. Fuse the viewpoints using their spatial clustering algorithms
+    clusters = cluster_multiview_candidates(
+        all_valid_candidates,
+        cluster_radius_m=0.02
+    )
+
+    if not clusters:
+        raise RuntimeError(f"Multi-view scan failed to localize a '{target_color}' cube.")
+
+    # Extract the highest-confidence cluster center
+    best_cluster = clusters[0]
+    fused_table_xy = np.asarray(best_cluster["fused_xy"], dtype=np.float64)
+    
+    print(f"[Vision Backend] Target localized at Table X: {fused_table_xy[0]:.4f}, Y: {fused_table_xy[1]:.4f}")
+    
+    # Save the coordinates to the environment instance variable
+    self.cubexy = fused_table_xy
+    
+    return self.cubexy
