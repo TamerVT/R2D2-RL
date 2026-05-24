@@ -6,17 +6,19 @@ from the ``scene.cubes`` section, and the goal sequence comes from
 order via ``run_sequence``; per-goal traces + final-state screenshots are
 written under ``--output-dir``.
 
+The ``align_grasp`` phase can use a pick-101 SAC checkpoint, with the scripted
+policy retained only as a fallback for plumbing smoke tests.
+
 Examples::
 
-    # Eval 2 (clutter, single goal) with the scripted local policy:
+    # Eval 2 (clutter, single goal):
     python r2d2_rl/scripts/run_eval_sequence.py \
         --config r2d2_rl/configs/hybrid_control_rl/eval2.yaml \
         --output-dir r2d2_rl/outputs/eval2_smoke --save-images
 
-    # Eval 3 (3 goals) with a trained SB3 align_grasp policy:
+    # Eval 3 (3 goals):
     python r2d2_rl/scripts/run_eval_sequence.py \
         --config r2d2_rl/configs/hybrid_control_rl/eval3.yaml \
-        --sb3-align-grasp-checkpoint r2d2_rl/outputs/hil_bc_sac_<ts>/final_model.zip \
         --output-dir r2d2_rl/outputs/eval3_run --save-images
 """
 
@@ -76,18 +78,33 @@ def parse_args() -> argparse.Namespace:
         help="Pregrasp regressor checkpoint (.pt or artifacts .zip).",
     )
     parser.add_argument(
-        "--sb3-align-grasp-checkpoint",
-        type=Path,
-        default=None,
-        help="Optional Flo/SB3 SAC checkpoint zip for the learned align_grasp phase.",
-    )
-    parser.add_argument("--sb3-align-grasp-device", default="cpu")
-    parser.add_argument("--sb3-align-grasp-max-steps", type=int, default=80)
-    parser.add_argument(
         "--enable-watchdog",
         action="store_true",
         help="Enable wrist-color visibility checks during transport.",
     )
+    parser.add_argument(
+        "--pick101-run",
+        type=Path,
+        default=None,
+        help=(
+            "pick-101 run directory. Uses best_model/best_model.zip, "
+            "final_model.zip, or the latest checkpoint, plus vec_normalize.pkl if present."
+        ),
+    )
+    parser.add_argument(
+        "--pick101-policy",
+        type=Path,
+        default=None,
+        help="Explicit pick-101 SAC .zip checkpoint for align_grasp.",
+    )
+    parser.add_argument(
+        "--pick101-vec-normalize",
+        type=Path,
+        default=None,
+        help="Explicit pick-101 vec_normalize.pkl stats.",
+    )
+    parser.add_argument("--pick101-action-scale", type=float, default=0.02)
+    parser.add_argument("--pick101-max-steps", type=int, default=300)
     parser.add_argument("--strict-controller", action="store_true")
     parser.add_argument("--save-images", action="store_true")
     return parser.parse_args()
@@ -130,17 +147,20 @@ def _cube_specs_from_config(config: dict) -> list:
         color = goals[0].get("target_color", "green") if goals else "green"
         if color == "any":
             color = "green"
-        return [CubeSpec(color=color, xy=(0.21, -0.03), z=0.01)]
+        return [CubeSpec(color=color, xy=(0.25, 0.0), z=0.015, size_cm=3)]
 
     specs = []
     for entry in raw:
-        xy = entry.get("xy") or entry.get("xy_base") or [0.21, -0.03]
+        xy = entry.get("xy") or entry.get("xy_base") or [0.25, 0.0]
+        size_cm = int(entry.get("size_cm", scene_cfg.get("cube_size_cm", 3)))
+        default_z = 0.015 if size_cm == 3 else 0.01
         specs.append(
             CubeSpec(
                 color=str(entry["color"]),
                 xy=(float(xy[0]), float(xy[1])),
-                z=float(entry.get("z", 0.01)),
+                z=float(entry.get("z", default_z)),
                 yaw=float(entry.get("yaw", 0.0)),
+                size_cm=size_cm,
             )
         )
     return specs
@@ -190,6 +210,7 @@ def main() -> int:
     from hybrid_control_rl.config import load_yaml_config
     from planning.hybrid_waypoint_planner import HybridWaypointPlanner
     from runtime.hybrid_task_executor import HybridTaskExecutor
+    from runtime.pick101_align_grasp_policy import Pick101AlignGraspPolicy, resolve_pick101_artifacts
     from runtime.rcs_sim_adapters import (
         RcsColorVisibilityChecker,
         RcsWristBlockObserver,
@@ -233,23 +254,27 @@ def main() -> int:
 
         planner = HybridWaypointPlanner(config)
         observer = RcsWristBlockObserver(controller, config, camera_name=wrist_camera_name)
-        policy_name = "scripted"
-        if args.sb3_align_grasp_checkpoint is not None:
-            if not args.sb3_align_grasp_checkpoint.exists():
-                raise FileNotFoundError(args.sb3_align_grasp_checkpoint)
-            from runtime.sb3_visual_align_grasp_policy import SB3VisualAlignGraspPolicy
-
-            policy = SB3VisualAlignGraspPolicy(
-                controller=controller,
-                config=config,
-                checkpoint_path=args.sb3_align_grasp_checkpoint,
-                device=args.sb3_align_grasp_device,
-                max_steps=args.sb3_align_grasp_max_steps,
-                camera_name=wrist_camera_name,
+        artifacts = resolve_pick101_artifacts(
+            run_dir=args.pick101_run,
+            model_path=args.pick101_policy,
+            vec_normalize_path=args.pick101_vec_normalize,
+        )
+        require_learned = bool((config.get("rl") or {}).get("require_learned_local_policy", False))
+        if artifacts is not None:
+            policy = Pick101AlignGraspPolicy(
+                controller,
+                config,
+                model_path=artifacts.model_path,
+                vec_normalize_path=artifacts.vec_normalize_path,
+                action_scale=args.pick101_action_scale,
+                max_steps=args.pick101_max_steps,
             )
-            policy_name = "sb3_visual"
+            policy_name = f"pick101:{artifacts.model_path}"
+        elif require_learned:
+            raise SystemExit("Config requires learned local policy; pass --pick101-run or --pick101-policy.")
         else:
             policy = ScriptedAlignGraspPolicy(controller, config)
+            policy_name = "scripted"
 
         visibility = (
             RcsColorVisibilityChecker(controller, config, camera_name=wrist_camera_name)
@@ -316,7 +341,7 @@ def main() -> int:
         print(f"  wrist_camera:  {wrist_camera_name}")
         print(f"  cubes in scene:")
         for spec in cube_specs:
-            print(f"    {spec.color:8s}  xy={spec.xy}  z={spec.z}")
+            print(f"    {spec.color:8s}  xy={spec.xy}  z={spec.z}  size_cm={spec.size_cm}")
         print(f"  goals:         {len(goals)}")
         for entry in per_goal:
             status = "OK" if entry.success else f"FAIL ({entry.failure_reason})"

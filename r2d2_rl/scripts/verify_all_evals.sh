@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Pre-demo sanity: run Eval 1, 2, 3 in the sim using the SCRIPTED align_grasp
-# policy (no learned checkpoint required), confirm each one returns successes
-# matching its goal count, and dump the summary JSONs.
+# policy, confirm each one returns successes matching its goal count, and dump
+# the summary JSONs.
 #
-# Use this before plugging in --sb3-align-grasp-checkpoint <path> to confirm
-# the hybrid pipeline itself is healthy.
+# The scripted policy is a placeholder for the align_grasp phase. The learned
+# RL policy has been removed and is being rebuilt from scratch.
 
 set -uo pipefail
 

@@ -1,0 +1,14 @@
+<mujoco model="yellow_cube_3cm">
+  <compiler angle="radian" autolimits="true"/>
+  <option cone="elliptic" impratio="10" noslip_iterations="3"/>
+  <default>
+    <geom solref="0.001 1" solimp="0.99 0.99 0.001"/>
+  </default>
+  <worldbody>
+    <body name="box_body">
+      <geom type="box" size="0.015 0.015 0.015" rgba="1.00 0.85 0.05 1"
+            name="box_geom" friction="0.5 0.05 0.001" mass="0.03" group="1"/>
+      <joint type="free" name="box_joint"/>
+    </body>
+  </worldbody>
+</mujoco>

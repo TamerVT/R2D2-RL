@@ -1,5 +1,5 @@
 diff --git a/assets/robots/so101/so101.xml b/assets/robots/so101/so101.xml
-index b5bb31d..624fbb7 100644
+index b5bb31d..cbb6d1e 100644
 --- a/assets/robots/so101/so101.xml
 +++ b/assets/robots/so101/so101.xml
 @@ -36,19 +36,19 @@
@@ -44,7 +44,7 @@ index b5bb31d..624fbb7 100644
                                      <!-- Joint from wrist to gripper -->
                                      <joint axis="0 0 1" name="5" type="hinge" range="-2.7925268969992407 2.7925267093826136" class="sts3215" />
                                      <inertial pos="0.000213627 0.000245138 -0.025187" mass="0.087" fullinertia="2.75087e-05 4.33657e-05 3.45059e-05 -3.35241e-07 -5.7352e-06 -5.17847e-08" />
-@@ -126,6 +126,21 @@
+@@ -126,8 +126,33 @@
                                      <!-- Part wrist_roll_follower_so101_v1 -->
                                      <geom type="mesh" class="visual" pos="5.55112e-17 -0.000218214 0.000949706" quat="0 1 0 0" mesh="wrist_roll_follower_so101_v1" material="wrist_roll_follower_so101_v1_material" />
                                      <geom type="mesh" class="collision" pos="5.55112e-17 -0.000218214 0.000949706" quat="0 1 0 0" mesh="wrist_roll_follower_so101_v1" material="wrist_roll_follower_so101_v1_material" />
@@ -65,7 +65,28 @@ index b5bb31d..624fbb7 100644
 +
                                      <!-- Frame gripper -->
                                      <site group="3" name="gripper" pos="-0.0079 -0.000218121 -0.0981274" quat="0.5 -0.5 0.5 -0.5" />
++                                    <!-- pick-101 grasp frames (TCP + midpoint between fingers).
++                                         Positions copied verbatim from pick-101's
++                                         so101_new_calib.xml so its IK controller + reward code
++                                         can reference these site names on our model. -->
++                                    <site group="3" name="gripperframe" pos="0.0 0.0 -0.0981274" quat="0.707107 0 0.707107 0" />
++                                    <site group="3" name="graspframe" pos="0.002338 0.000055 -0.037843" quat="0.707107 0 0.707107 0" />
++                                    <!-- pick-101 static finger collision pad (high tangential
++                                         friction tiny box at the static fingertip -- what actually
++                                         grips the cube). -->
++                                    <geom name="static_finger_pad" type="box" size="0.00125 0.00125 0.00125" pos="-0.008875 0.0 -0.100" rgba="1 0.5 0.5 0.8" friction="1 0.05 0.001" />
                                      <!-- Link moving_jaw_so101_v1 -->
+                                     <body name="moving_jaw_so101_v1" pos="0.0202 0.0188 -0.0234" quat="0.707107 0.707107 1.47485e-15 -6.52758e-15">
+                                         <!-- Joint from gripper to moving_jaw_so101_v1 -->
+@@ -136,6 +161,8 @@
+                                         <!-- Part moving_jaw_so101_v1 -->
+                                         <geom type="mesh" class="visual" pos="-5.55112e-17 -1.94746e-17 0.0189" quat="1 -0 1.86338e-16 6.90343e-24" mesh="moving_jaw_so101_v1" material="moving_jaw_so101_v1_material" />
+                                         <geom type="mesh" class="collision" pos="-5.55112e-17 -1.94746e-17 0.0189" quat="1 -0 1.86338e-16 6.90343e-24" mesh="moving_jaw_so101_v1" material="moving_jaw_so101_v1_material" />
++                                        <!-- pick-101 moving finger collision pad. -->
++                                        <geom name="moving_finger_pad" type="box" size="0.00125 0.00125 0.00125" pos="-0.01136 -0.076 0.019" rgba="0.5 0.5 1 0.8" friction="1 0.05 0.001" />
+                                     </body>
+                                 </body>
+                             </body>
 diff --git a/assets/scenes/empty_world/scene.xml b/assets/scenes/empty_world/scene.xml
 index 8d84576..d381f47 100644
 --- a/assets/scenes/empty_world/scene.xml

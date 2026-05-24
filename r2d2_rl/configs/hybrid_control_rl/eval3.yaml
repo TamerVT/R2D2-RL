@@ -7,10 +7,16 @@ scene:
   cubes:
     - color: red
       xy: [0.20, 0.06]
+      size_cm: 3
+      z: 0.015
     - color: blue
       xy: [0.22, -0.05]
+      size_cm: 3
+      z: 0.015
     - color: green
       xy: [0.18, 0.00]
+      size_cm: 3
+      z: 0.015
 
 eval:
   task: 3

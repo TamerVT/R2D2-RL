@@ -7,9 +7,9 @@ Extends ``rcs.envs.configs.EmptyWorldSO101`` with:
 - ``headless=True`` by default so the env can be created in WSL2 / CI without
   a display.
 
-The cube assets are the same 2 cm multicolor MJCFs used by the
-LeRobot-compatible local-grasp training env, so wrist-camera framing and object
-scale match Flo's sim-to-real policy input.
+The default cube assets are the same 3 cm, high-friction cube geometry used by
+pick-101's lift training env, so the hybrid sim matches the learned local policy
+scale and contact assumptions.
 """
 
 from __future__ import annotations
@@ -36,6 +36,17 @@ DEFAULT_CUBE_PATHS: dict[str, str] = {
     "red": str(CUBE_ASSETS_DIR / "red_cube_2cm.xml"),
 }
 
+# 3 cm cube assets matching pick-101's training cube geometry and contact
+# settings (half-size 0.015, friction "0.5 0.05 0.001").
+CUBE_PATHS_3CM: dict[str, str] = {
+    "blue": str(CUBE_ASSETS_DIR / "blue_cube_3cm.xml"),
+    "green": str(CUBE_ASSETS_DIR / "green_cube_3cm.xml"),
+    "purple": str(CUBE_ASSETS_DIR / "purple_cube_3cm.xml"),
+    "orange": str(CUBE_ASSETS_DIR / "orange_cube_3cm.xml"),
+    "yellow": str(CUBE_ASSETS_DIR / "yellow_cube_3cm.xml"),
+    "red": str(CUBE_ASSETS_DIR / "red_cube_3cm.xml"),
+}
+
 
 @dataclass(kw_only=True)
 class CubeSpec:
@@ -43,8 +54,9 @@ class CubeSpec:
 
     color: str
     xy: tuple[float, float]
-    z: float = 0.01
+    z: float = 0.015
     yaw: float = 0.0
+    size_cm: int = 3  # cube edge length in cm; 3 cm matches pick-101's training
 
 
 @dataclass(kw_only=True)
@@ -56,12 +68,15 @@ class Project3SO101Config:
     """
 
     cubes: list[CubeSpec] = field(
-        default_factory=lambda: [CubeSpec(color="green", xy=(0.21, -0.03), z=0.01)]
+        default_factory=lambda: [CubeSpec(color="green", xy=(0.25, 0.0), z=0.015)]
     )
     wrist_camera_resolution: tuple[int, int] = (640, 480)
     wrist_camera_fovy: float = 55.0
     wrist_camera_name: str = "robotwrist"
     use_embedded_wrist_camera: bool = True
+    # Set False to skip wrist-camera rendering entirely (e.g. state-based RL
+    # training, which never reads frames). Physics is identical either way.
+    enable_wrist_camera: bool = True
     wrist_camera_offset: rcs.common.Pose | None = None
     # Match LeRobotAlignGraspEnv: lower the SO-101 base 3 cm so its mounting
     # plate rests on the floor plane.  This is what Flo's training data assumes,
@@ -89,43 +104,51 @@ class Project3SO101Env(EmptyWorldSO101):
             )
         }
 
-        width, height = self.p3_cfg.wrist_camera_resolution
-        wrist_camera_name = self.p3_cfg.wrist_camera_name
-        cfg.camera_cfgs = {
-            wrist_camera_name: SimCameraConfig(
-                identifier=wrist_camera_name,
-                type=CameraType.fixed,
-                resolution_width=width,
-                resolution_height=height,
-                frame_rate=30,
-            ),
-        }
-
-        if self.p3_cfg.use_embedded_wrist_camera:
-            # Flo's sim-to-real training path uses the camera embedded in the
-            # patched SO101 XML. RCS prefixes ``<camera name="wrist">`` with
-            # the robot prefix, so it appears as ``robotwrist`` in frames.
+        if not self.p3_cfg.enable_wrist_camera:
+            cfg.camera_cfgs = None
             cfg.camera_adds = None
         else:
-            wrist_offset = self.p3_cfg.wrist_camera_offset
-            if wrist_offset is None:
-                wrist_offset = rcs.common.Pose(
-                    translation=np.array([0.04, 0.0, 0.06]),
-                    rpy_vector=np.array([np.pi / 2, 0.0, -0.8]),
-                )
-            cfg.camera_adds = {
-                wrist_camera_name: CameraAdderConfig(
-                    fovy=self.p3_cfg.wrist_camera_fovy,
-                    offset=wrist_offset,
-                    robot_name="robot",
+            width, height = self.p3_cfg.wrist_camera_resolution
+            wrist_camera_name = self.p3_cfg.wrist_camera_name
+            cfg.camera_cfgs = {
+                wrist_camera_name: SimCameraConfig(
+                    identifier=wrist_camera_name,
+                    type=CameraType.fixed,
+                    resolution_width=width,
+                    resolution_height=height,
+                    frame_rate=30,
                 ),
             }
+            if self.p3_cfg.use_embedded_wrist_camera:
+                # Flo's sim-to-real training path uses the camera embedded in
+                # the patched SO101 XML. RCS prefixes ``<camera name="wrist">``
+                # with the robot prefix, so it appears as ``robotwrist``.
+                cfg.camera_adds = None
+            else:
+                wrist_offset = self.p3_cfg.wrist_camera_offset
+                if wrist_offset is None:
+                    wrist_offset = rcs.common.Pose(
+                        translation=np.array([0.04, 0.0, 0.06]),
+                        rpy_vector=np.array([np.pi / 2, 0.0, -0.8]),
+                    )
+                cfg.camera_adds = {
+                    wrist_camera_name: CameraAdderConfig(
+                        fovy=self.p3_cfg.wrist_camera_fovy,
+                        offset=wrist_offset,
+                        robot_name="robot",
+                    ),
+                }
 
         cube_objects: dict[str, tuple[str, rcs.common.Pose]] = {}
         for idx, cube in enumerate(self.p3_cfg.cubes):
-            xml_path = DEFAULT_CUBE_PATHS.get(cube.color)
+            if cube.size_cm == 3:
+                xml_path = CUBE_PATHS_3CM.get(cube.color)
+            else:
+                xml_path = DEFAULT_CUBE_PATHS.get(cube.color)
             if xml_path is None:
-                raise ValueError(f"No MJCF registered for cube color '{cube.color}'.")
+                raise ValueError(
+                    f"No MJCF registered for cube color '{cube.color}' at size {cube.size_cm} cm."
+                )
             half_yaw = cube.yaw / 2.0
             cube_objects[f"cube_{cube.color}_{idx}"] = (
                 xml_path,

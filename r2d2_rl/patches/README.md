@@ -14,6 +14,10 @@ Modifies two RCS asset files:
     `gripper_body` — `LeRobotAlignGraspEnv` / `Project3SO101Env` reference it
     as `robotwrist` at runtime. Without this the env fails ("fixed camera id
     outside valid range").
+  - Adds pick-101's `gripperframe` / `graspframe` sites and
+    `static_finger_pad` / `moving_finger_pad` collision geoms. The state-based
+    pick-101 env and the deployed SAC adapter both depend on those names and on
+    the high-friction pad contacts.
   - Darkens the SO-101 materials to near-black (sim-to-real visual match).
   - Adjusts the `gripper_body` quaternion for the wrist-camera framing.
 - `assets/scenes/empty_world/scene.xml`

@@ -26,8 +26,9 @@ DEFAULT_OUT = R2D2_RL / "outputs" / "project3_screenshot"
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output-dir", type=Path, default=DEFAULT_OUT)
-    p.add_argument("--cube-xy", type=float, nargs=2, default=[0.21, -0.03])
-    p.add_argument("--cube-z", type=float, default=0.01)
+    p.add_argument("--cube-xy", type=float, nargs=2, default=[0.25, 0.0])
+    p.add_argument("--cube-size-cm", type=int, default=3)
+    p.add_argument("--cube-z", type=float, default=None)
     p.add_argument("--cube-color", type=str, default="green")
     p.add_argument("--width", type=int, default=640)
     p.add_argument("--height", type=int, default=480)
@@ -157,9 +158,17 @@ def main() -> int:
         return 2
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    cube_z = float(args.cube_z) if args.cube_z is not None else (0.015 if args.cube_size_cm == 3 else 0.01)
 
     p3_cfg = Project3SO101Config(
-        cubes=[CubeSpec(color=args.cube_color, xy=tuple(args.cube_xy), z=args.cube_z)],
+        cubes=[
+            CubeSpec(
+                color=args.cube_color,
+                xy=tuple(args.cube_xy),
+                z=cube_z,
+                size_cm=args.cube_size_cm,
+            )
+        ],
         wrist_camera_resolution=(args.width, args.height),
         headless=True,
     )

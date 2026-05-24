@@ -2,8 +2,8 @@
 
 This is a plumbing/integration runner: it uses RCS for the robot sim and wrist
 camera, HSV perception for target localization, the pure-numeric waypoint
-planner, the hybrid executor state machine, and either a scripted or learned
-``align_grasp`` adapter.
+planner, the hybrid executor state machine, and either the pick-101 SAC
+``align_grasp`` policy or the scripted fallback.
 """
 
 from __future__ import annotations
@@ -33,8 +33,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--cube-color", default="green")
-    parser.add_argument("--cube-xy", type=float, nargs=2, default=[0.21, -0.03])
-    parser.add_argument("--cube-z", type=float, default=0.01)
+    parser.add_argument("--cube-xy", type=float, nargs=2, default=[0.25, 0.0])
+    parser.add_argument("--cube-size-cm", type=int, default=3)
+    parser.add_argument("--cube-z", type=float, default=None)
     parser.add_argument("--bowl-xyz", type=float, nargs=3, default=None)
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
@@ -51,31 +52,6 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_PREGRASP_ARTIFACTS,
     )
     parser.add_argument(
-        "--sb3-align-grasp-checkpoint",
-        type=Path,
-        default=None,
-        help="Optional Flo/SB3 SAC checkpoint zip for the learned align_grasp phase.",
-    )
-    parser.add_argument(
-        "--sb3-align-grasp-device",
-        default="cpu",
-        help="Device passed to stable_baselines3.SAC.load when using the SB3 adapter.",
-    )
-    parser.add_argument(
-        "--sb3-align-grasp-max-steps",
-        type=int,
-        default=80,
-        help="Maximum learned-policy control steps during the align_grasp phase.",
-    )
-    parser.add_argument(
-        "--sb3-align-grasp-camera-name",
-        default=None,
-        help=(
-            "RCS camera key to expose as observation.images.wrist for the SB3 policy. "
-            "Defaults to the Project3SO101Env wrist camera."
-        ),
-    )
-    parser.add_argument(
         "--enable-watchdog",
         action="store_true",
         help=(
@@ -83,6 +59,29 @@ def parse_args() -> argparse.Namespace:
             "Disabled by default for scripted sim smoke."
         ),
     )
+    parser.add_argument(
+        "--pick101-run",
+        type=Path,
+        default=None,
+        help=(
+            "pick-101 run directory. Uses best_model/best_model.zip, "
+            "final_model.zip, or the latest checkpoint, plus vec_normalize.pkl if present."
+        ),
+    )
+    parser.add_argument(
+        "--pick101-policy",
+        type=Path,
+        default=None,
+        help="Explicit pick-101 SAC .zip checkpoint for align_grasp.",
+    )
+    parser.add_argument(
+        "--pick101-vec-normalize",
+        type=Path,
+        default=None,
+        help="Explicit pick-101 vec_normalize.pkl stats.",
+    )
+    parser.add_argument("--pick101-action-scale", type=float, default=0.02)
+    parser.add_argument("--pick101-max-steps", type=int, default=300)
     parser.add_argument("--strict-controller", action="store_true")
     parser.add_argument("--save-images", action="store_true")
     return parser.parse_args()
@@ -122,6 +121,7 @@ def main() -> int:
     from hybrid_control_rl.config import load_yaml_config
     from planning.hybrid_waypoint_planner import HybridWaypointPlanner
     from runtime.hybrid_task_executor import HybridTaskExecutor, TaskGoal
+    from runtime.pick101_align_grasp_policy import Pick101AlignGraspPolicy, resolve_pick101_artifacts
     from runtime.rcs_sim_adapters import (
         RcsColorVisibilityChecker,
         RcsWristBlockObserver,
@@ -138,14 +138,21 @@ def main() -> int:
         args.bowl_xyz if args.bowl_xyz is not None else goal_cfg.get("bowl_xyz_base", [0.30, 0.10, 0.05]),
         dtype=np.float64,
     )
+    cube_z = float(args.cube_z) if args.cube_z is not None else (0.015 if args.cube_size_cm == 3 else 0.01)
 
     p3_cfg = Project3SO101Config(
-        cubes=[CubeSpec(color=args.cube_color, xy=tuple(args.cube_xy), z=args.cube_z)],
+        cubes=[
+            CubeSpec(
+                color=args.cube_color,
+                xy=tuple(args.cube_xy),
+                z=cube_z,
+                size_cm=args.cube_size_cm,
+            )
+        ],
         wrist_camera_resolution=(args.width, args.height),
         headless=True,
     )
     wrist_camera_name = p3_cfg.wrist_camera_name
-    sb3_camera_name = args.sb3_align_grasp_camera_name or wrist_camera_name
     scene = Project3SO101Env(p3_cfg)
     env = scene.create_env(scene.config())
     controller = RcsWaypointController(
@@ -170,23 +177,28 @@ def main() -> int:
 
         planner = HybridWaypointPlanner(config)
         observer = RcsWristBlockObserver(controller, config, camera_name=wrist_camera_name)
-        policy_name = "scripted"
-        if args.sb3_align_grasp_checkpoint is not None:
-            if not args.sb3_align_grasp_checkpoint.exists():
-                raise FileNotFoundError(args.sb3_align_grasp_checkpoint)
-            from runtime.sb3_visual_align_grasp_policy import SB3VisualAlignGraspPolicy
-
-            policy = SB3VisualAlignGraspPolicy(
-                controller=controller,
-                config=config,
-                checkpoint_path=args.sb3_align_grasp_checkpoint,
-                device=args.sb3_align_grasp_device,
-                max_steps=args.sb3_align_grasp_max_steps,
-                camera_name=sb3_camera_name,
+        artifacts = resolve_pick101_artifacts(
+            run_dir=args.pick101_run,
+            model_path=args.pick101_policy,
+            vec_normalize_path=args.pick101_vec_normalize,
+        )
+        require_learned = bool((config.get("rl") or {}).get("require_learned_local_policy", False))
+        if artifacts is not None:
+            policy = Pick101AlignGraspPolicy(
+                controller,
+                config,
+                model_path=artifacts.model_path,
+                vec_normalize_path=artifacts.vec_normalize_path,
+                action_scale=args.pick101_action_scale,
+                max_steps=args.pick101_max_steps,
+                cube_z=cube_z,
             )
-            policy_name = "sb3_visual"
+            policy_name = f"pick101:{artifacts.model_path}"
+        elif require_learned:
+            raise SystemExit("Config requires learned local policy; pass --pick101-run or --pick101-policy.")
         else:
             policy = ScriptedAlignGraspPolicy(controller, config)
+            policy_name = "scripted"
         visibility = (
             RcsColorVisibilityChecker(controller, config, camera_name=wrist_camera_name)
             if args.enable_watchdog

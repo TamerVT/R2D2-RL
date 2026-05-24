@@ -1,0 +1,17 @@
+<mujoco model="green_cube_3cm">
+  <!-- 3 cm cube matching pick-101's lift_cube.xml geometry (half-size 0.015,
+       wood friction "0.5 0.05 0.001", elliptic cone with impratio 10).
+       Used by the pick-101-style RL training and the hybrid pipeline. -->
+  <compiler angle="radian" autolimits="true"/>
+  <option cone="elliptic" impratio="10" noslip_iterations="3"/>
+  <default>
+    <geom solref="0.001 1" solimp="0.99 0.99 0.001"/>
+  </default>
+  <worldbody>
+    <body name="box_body">
+      <geom type="box" size="0.015 0.015 0.015" rgba="0 0.984 0.373 1"
+            name="box_geom" friction="0.5 0.05 0.001" mass="0.03" group="1"/>
+      <joint type="free" name="box_joint"/>
+    </body>
+  </worldbody>
+</mujoco>

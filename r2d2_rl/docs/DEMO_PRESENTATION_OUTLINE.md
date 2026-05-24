@@ -104,11 +104,10 @@ Have ready in three terminal tabs:
 # Tab A
 bash r2d2_rl/scripts/verify_all_evals.sh   # baseline scripted runs
 
-# Tab B
+# Tab B  (align_grasp runs the scripted placeholder; RL policy removed)
 MUJOCO_GL=egl python r2d2_rl/scripts/run_eval_sequence.py \
     --config r2d2_rl/configs/hybrid_control_rl/eval3.yaml \
     --output-dir r2d2_rl/outputs/eval3_demo \
-    --sb3-align-grasp-checkpoint r2d2_rl/outputs/hil_bc_sac_v1/final_model.zip \
     --enable-watchdog --save-images
 
 # Tab C  (open in browser)

@@ -7,8 +7,8 @@ workspace:
   table_plane_base:
     normal: [0.0, 0.0, 1.0]
     d: -0.0
-  object_height: 0.02
-  z_object_center: 0.01
+  object_height: 0.03
+  z_object_center: 0.015
   bounds_xy:
     x: [0.12, 0.45]
     y: [-0.25, 0.25]

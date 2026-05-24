@@ -1,0 +1,79 @@
+# Curriculum fine-tune from the 1.2 M state SAC teacher.
+# See r2d2_rl/scripts/train_pick101_curriculum_finetune.py + the plan file
+# by-searching-up-the-gleaming-bonbon.md.
+
+experiment:
+  name: "lift_curriculum_finetune_project3_rcs"
+  base_dir: "r2d2_rl/outputs/pick101_rcs"
+
+training:
+  timesteps: 1000000
+  eval_freq: 10000
+  eval_episodes: 10
+  save_freq: 100000
+  seed: 43
+  teacher_checkpoint: >-
+    r2d2_rl/outputs/pick101_rcs/lift_curriculum_s3_project3_rcs/20260524_050505_resumed/checkpoints/sac_lift_1200000_steps.zip
+
+sac:
+  # Match the teacher's hyperparameters so the optimizer state behaves
+  # consistently after SAC.load.
+  learning_rate: 3.0e-4
+  buffer_size: 100000
+  learning_starts: 1000
+  batch_size: 256
+  tau: 0.005
+  gamma: 0.99
+  train_freq: 1
+  gradient_steps: 1
+  # Optional safety net: if >0, raise log_ent_coef to log(floor) right after
+  # SAC.load so the teacher's collapsed entropy doesn't kill exploration.
+  ent_coef_floor: 0.005
+
+env:
+  normalize_obs: true
+  normalize_reward: true
+  max_episode_steps: 300
+  action_scale: 0.02
+  lift_height: 0.08
+  hold_steps: 150
+  reward_type: "dense"
+  reward_version: "v11"
+  curriculum_stage: 3
+  lock_wrist: true
+  cube_color: "green"
+  cube_xy: [0.25, 0.0]
+  cube_z: 0.01
+  cube_size_cm: 2
+  robot_z_offset: -0.03
+  settle_steps: 50
+
+curriculum:
+  # Linear schedule over total_curriculum_steps; success-gated freeze.
+  total_curriculum_steps: 1000000
+  base_xy_jitter: 0.02          # = teacher's training jitter at p=0
+  max_xy_jitter: 0.08
+  base_yaw_deg: 0.0
+  max_yaw_deg: 45.0
+  base_arm_xy_offset: 0.005
+  max_arm_xy_offset: 0.035
+  base_arm_z_low: 0.035
+  base_arm_z_high: 0.045
+  max_arm_z_extra: 0.025
+  # Circle penalty: cube must stay within 4 cm of its reset XY.
+  circle_radius: 0.04
+  circle_penalty_base: 25.0
+  circle_penalty_slope: 50.0
+  circle_penalty_warmup_until: 0.3
+  # Reward extension knobs.
+  drop_penalty_extra: 8.0
+  lift_progress_cap: 1.0
+  # Success-gated freeze: pause curriculum advance if rolling success drops.
+  success_gate_threshold: 0.4
+  success_gate_window: 100
+  success_gate_stall_grace: 20000
+
+eval:
+  episodes: 50
+  video_width: 640
+  video_height: 480

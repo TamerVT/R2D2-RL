@@ -16,48 +16,76 @@ r2d2_rl/
 ├── planning/                  Hybrid waypoint planner (pregrasp/lift/transport/release).
 ├── control/                   RCS waypoint controller adapter
 │                              + optional pregrasp joint regressor loader.
-├── runtime/                   Hybrid task executor + RCS sim adapters
-│                              + learned-policy adapters, including SB3/Flo.
+├── runtime/                   Hybrid task executor + RCS sim adapters.
 ├── envs/                      RCS Project 3 SO101 env + colored cubes.
 │
-├── rl/                        SAC trainers/envs for the align_grasp policy.
-│   ├── align_grasp_env.py     Training env wrapping Project3SO101Env.
-│   ├── sac.py                 SAC agent (actor + critic + auto-temperature).
-│   ├── replay_buffer.py       FIFO replay buffer.
-│   ├── lerobot_align_grasp_env.py  RCS sim with LeRobot wrist/state/action ABI.
-│   ├── visual_sac.py          Legacy visual SAC for LeRobot-compatible observations.
-│   ├── visual_replay_buffer.py Replay buffer for wrist image + state.
-│   └── __init__.py
-│
-├── RL_envs/                   Generic RL building blocks.
-│   ├── networks.py            MLP / GaussianActor / SquashedGaussianActor / DoubleQNet.
-│   ├── so100_mdp_utils.py     reset_robot / process_action / compute_reward / get_obs.
-│   ├── rotation_utils.py      Quaternion utilities (quat_mul, rot_mat_to_quat, ...).
-│   ├── so100_rl_env.py        HW4 SO100 RL env (EE tracking; reference only).
-│   ├── cartpole_wrapper.py    Toy env (not used in Project 3).
-│   └── grid_world.py          Toy env (not used in Project 3).
+├── rl/                        RL align_grasp policy (rebuilt from scratch).
+│   ├── config.py              AlignGraspEnvConfig / SacTrainConfig dataclasses.
+│   ├── cube_pose.py           Cube free-joint discovery + ground-truth pose.
+│   ├── align_grasp_env.py     AlignGraspEnv (joint-space Gym env) + obs builder.
+│   └── callbacks.py           SB3 success-rate callback.
 │
 ├── calibration/               LeRobot SO-follower / SO-leader JSON calibration.
 ├── configs/hybrid_control_rl/ YAML configs (base + per-eval overrides).
 ├── scripts/                   Runtime entry points.
 │   ├── run_hybrid_eval_sim.py        End-to-end Eval 1 in RCS sim.
+│   ├── run_eval_sequence.py          Multi-goal Eval 2 / Eval 3 in RCS sim.
+│   ├── train_align_grasp.py          SB3 SAC trainer for the RL align_grasp policy.
+│   ├── eval_align_grasp.py           Standalone success-rate eval of a checkpoint.
 │   ├── render_project3_screenshot.py Wrist + external view PNG.
 │   ├── validate_pixel_to_table.py    Closed-loop projection accuracy.
 │   ├── test_rcs_so101_sim.py         RCS env smoke test.
 │   ├── test_wrist_camera_feed.py     Legacy MuJoCo wrist-cam demo.
-│   ├── train_align_grasp.py          Legacy custom SAC trainer.
-│   ├── train_lerobot_align_grasp.py  Legacy custom visual SAC trainer.
-│   ├── train_real_hil_bc_policy.py   Canonical BC warm-start on real HIL demos.
-│   ├── train_visual_hil_compat_sac.py Canonical BC-pretrain + SB3 SAC trainer.
 │   ├── Cam_calibration.py            WIP camera intrinsic calibration.
 │   ├── Cam_workflow.py               Color-detection prototype.
-│   ├── pid_control.py                HW2-style quintic-PID demo.
-│   └── RL_Preprocess.py              Placeholder stub.
+│   └── pid_control.py                HW2-style quintic-PID demo.
 │
 ├── tests/                     Unit tests.
 ├── docs/                      Design docs (audit, revised spec, RCS overlap).
 └── outputs/                   Curated artifacts + RL checkpoints.
 ```
+
+## RL `align_grasp` policy
+
+The contact-rich `align_grasp` phase is being rebuilt as a **state-based SAC**
+policy (Stable-Baselines3). `AlignGraspEnv` wraps the real `Project3SO101Env`
+scene: each episode snaps the arm above the cube (pregrasp regressor) and the
+policy must descend, grasp, and lift it.
+
+**The policy is joint-space.** RCS's SO-101 cartesian IK cannot move the arm in
+XY (`ik_success=False` for any XY delta), so the env is created in
+`ControlMode.JOINTS` and the action is `[dq1..dq5, gripper]`. This also makes
+the policy yaw-aware for Stage 2 (gripper yaw is the `wrist_roll` joint).
+
+```bash
+# Train Stage 1 (fixed cube orientation):
+MUJOCO_GL=egl python r2d2_rl/scripts/train_align_grasp.py \
+    --output-dir r2d2_rl/outputs/align_grasp_sac_stage1 --total-timesteps 400000
+
+# Evaluate a checkpoint (success rate over N episodes):
+MUJOCO_GL=egl python r2d2_rl/scripts/eval_align_grasp.py \
+    --checkpoint r2d2_rl/outputs/align_grasp_sac_stage1/final_model.zip --episodes 50
+
+# Stage 2 (randomized cube yaw), warm-started from Stage 1:
+MUJOCO_GL=egl python r2d2_rl/scripts/train_align_grasp.py --stage 2 \
+    --warm-start r2d2_rl/outputs/align_grasp_sac_stage1/final_model.zip \
+    --output-dir r2d2_rl/outputs/align_grasp_sac_stage2
+```
+
+The RL policy is wired into the full hybrid pipeline. Because RCS's SO-101
+cartesian IK cannot do XY, the whole run uses a `ControlMode.JOINTS` env and a
+joint-space controller (`control/joint_hybrid_controller.py`): the regressor
+handles XY moves (approach, transport), `rcs.common.Pin` IK handles vertical
+moves (lift):
+
+```bash
+MUJOCO_GL=egl python r2d2_rl/scripts/run_hybrid_eval_sim.py \
+    --rl-align-grasp-checkpoint r2d2_rl/outputs/align_grasp_sac_stage1/final_model.zip \
+    --save-images
+```
+
+Without `--rl-align-grasp-checkpoint` the runner uses the cartesian env + the
+`ScriptedAlignGraspPolicy` placeholder, unchanged.
 
 ## Imports
 
@@ -67,8 +95,8 @@ The package boundary is `r2d2_rl/` itself. Scripts and tests add
 ```python
 from estimation.pixel_to_table import PixelToTableProjector
 from perception.color_block_detector import ColorBlockDetector
-from rl.sac import SACAgent
-from RL_envs.networks import SquashedGaussianActor, DoubleQNet
+from planning.hybrid_waypoint_planner import HybridWaypointPlanner
+from runtime.hybrid_task_executor import HybridTaskExecutor
 ```
 
 Package-style imports also work from the repository root, e.g.
@@ -88,10 +116,9 @@ From the repo root (`project3/`), with the `lerobot-p3-rcs` conda env active:
 # Full pipeline end-to-end (Eval 1):
 MUJOCO_GL=egl python r2d2_rl/scripts/run_hybrid_eval_sim.py --save-images
 
-# Full pipeline with Flo's SB3 visual align_grasp checkpoint:
-MUJOCO_GL=egl python r2d2_rl/scripts/run_hybrid_eval_sim.py \
-    --sb3-align-grasp-checkpoint r2d2_rl/outputs/hil_bc_sac_v1/final_model.zip \
-    --save-images
+# Multi-goal Eval 2 / Eval 3:
+MUJOCO_GL=egl python r2d2_rl/scripts/run_eval_sequence.py \
+    --config r2d2_rl/configs/hybrid_control_rl/eval3.yaml --save-images
 
 # Wrist + external screenshot:
 MUJOCO_GL=egl python r2d2_rl/scripts/render_project3_screenshot.py --external-view
@@ -100,45 +127,16 @@ MUJOCO_GL=egl python r2d2_rl/scripts/render_project3_screenshot.py --external-vi
 conda activate lerobot-p3
 MUJOCO_GL=egl python r2d2_rl/scripts/validate_pixel_to_table.py --headless
 
-# Canonical sim-to-real training path:
-MUJOCO_GL=egl python r2d2_rl/scripts/train_real_hil_bc_policy.py \
-    --dataset-root r2d2_rl/outputs/hil_dataset/p3_local_grasp_hil_multicolor_colorcond_v1 \
-    --output-dir r2d2_rl/outputs/real_hil_bc_warmstart \
-    --epochs 80 --zero-motor-currents
-
-MUJOCO_GL=egl python r2d2_rl/scripts/train_visual_hil_compat_sac.py \
-    --output-dir r2d2_rl/outputs/hil_bc_sac_v1 \
-    --normalization-stats r2d2_rl/outputs/real_hil_bc_warmstart/normalization_stats.json \
-    --bc-dataset-root r2d2_rl/outputs/hil_dataset/p3_local_grasp_hil_multicolor_colorcond_v1 \
-    --bc-pretrain-epochs 80 --bc-zero-motor-currents \
-    --total-timesteps 100000
-
 # Tests (works in both envs):
 python -m unittest discover -s r2d2_rl/tests -p 'test_*.py'
 ```
 
-The visual LeRobot-compatible policy boundary is:
+The hybrid sim uses the patched SO101 `robotwrist` camera and 2 cm cube
+assets. Its approach phase uses the pregrasp xy->joint regressor by default;
+pass `--no-use-pregrasp-regressor` for legacy Cartesian waypoint debugging.
 
-- `observation.images.wrist`: uint8 RGB, channel-first `[3, 128, 128]`
-- `observation.state`: 24D float32 `[positions, velocities, currents, target_color_onehot]`
-- action: 6D absolute SO-101 follower target in calibrated real-like units
-
-The LeRobot-compatible env uses its own 2 cm cube MJCFs for
-`blue/green/purple/orange/yellow/red` so this training surface can match the
-HIL target-color encoding without patching RCS assets.
-
-The hybrid sim uses the same patched SO101 `robotwrist` camera and 2 cm cube
-assets. Its approach phase also uses Flo's pregrasp xy->joint regressor by
-default, so the wrist frame handed to `align_grasp` has the same top-down
-gripper/cube geometry as the BC+SAC training resets. Pass
-`--no-use-pregrasp-regressor` only for legacy Cartesian waypoint debugging.
-
-`runtime/sb3_visual_align_grasp_policy.py` loads Flo's SB3 `final_model.zip`
-and exposes the hybrid executor's `run("align_grasp", color, belief) -> bool`
-interface. This keeps HSV perception, pixel-to-table projection, Kalman
-belief, classical approach/lift/transport/release, and swaps only the local
-visual grasp phase.
-
-The older `train_align_grasp.py`, `train_lerobot_align_grasp.py`, and
-`runtime/lerobot_visual_align_grasp_policy.py` remain as reference paths for
-the custom SAC stack, but they are not the canonical sim-to-real workflow.
+Without an RL checkpoint the `align_grasp` phase uses `ScriptedAlignGraspPolicy`
+(`runtime/rcs_sim_adapters.py`), a placeholder that moves to the belief mean and
+closes the gripper. With `--rl-align-grasp-checkpoint` the trained SAC policy
+(`runtime/rl_align_grasp_policy.py`) runs instead — see the **RL `align_grasp`
+policy** section above.

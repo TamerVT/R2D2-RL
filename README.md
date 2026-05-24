@@ -72,20 +72,15 @@ project3/
 │   ├── estimation/                    Pixel-to-table + per-color Kalman.
 │   ├── planning/                      Belief-gated waypoint planner.
 │   ├── control/                       RCS waypoint controller adapter.
-│   ├── runtime/                       Hybrid task executor + RCS adapters
-│   │                                  + learned-policy adapter.
+│   ├── runtime/                       Hybrid task executor + RCS adapters.
 │   ├── envs/                          RCS SO-101 scene + colored cubes.
-│   ├── rl/                            SAC trainer, replay buffer,
-│   │                                  align_grasp training env.
-│   ├── RL_envs/                       Generic RL building blocks
-│   │                                  (MLP / GaussianActor / DoubleQNet).
 │   ├── calibration/                   LeRobot SO-follower / SO-leader JSONs.
 │   ├── configs/hybrid_control_rl/     YAML configs (base + per-eval overrides).
 │   ├── scripts/                       Entry points (run_hybrid_eval_sim.py,
-│   │                                  train_align_grasp.py, …).
+│   │                                  run_eval_sequence.py, …).
 │   ├── tests/                         Unit tests.
 │   ├── docs/                          Design docs (audit, revised spec, RCS overlap).
-│   └── outputs/                       Curated artifacts + RL checkpoints.
+│   └── outputs/                       Curated artifacts.
 │
 ├── external/robot-control-stack/      RCS clone (gitignored, installed via pip).
 ├── ethz-course-2026/                  ETH coursework (gitignored).
@@ -154,19 +149,15 @@ python -m unittest discover -s r2d2_rl/tests -t r2d2_rl -p 'test_*.py'
 | End-to-end sim runner | done | `r2d2_rl/scripts/run_hybrid_eval_sim.py` |
 | Screenshot tooling | done | `r2d2_rl/scripts/render_project3_screenshot.py` |
 | Pixel-to-table closed-loop validator | done | `r2d2_rl/scripts/validate_pixel_to_table.py` |
-| Unit tests (47, all green) | done | `r2d2_rl/tests/` |
-| RL building blocks (`build_mlp`, `GaussianActor`, `SquashedGaussianActor`, `DoubleQNet`) | done | `r2d2_rl/RL_envs/networks.py` |
-| SAC agent (actor + critic + auto-temperature + replay buffer) | done | `r2d2_rl/rl/sac.py`, `r2d2_rl/rl/replay_buffer.py` |
-| `align_grasp` RL training env (resets near pregrasp, shaped reward, flat obs) | done | `r2d2_rl/rl/align_grasp_env.py` |
-| SAC training script | done | `r2d2_rl/scripts/train_align_grasp.py` |
-| Learned policy adapter (loads checkpoint, plugs into hybrid executor) | done | `r2d2_rl/runtime/learned_align_grasp_policy.py` |
+| Unit tests (55, all green) | done | `r2d2_rl/tests/` |
+| Scripted `align_grasp` placeholder policy (move-to-belief + close gripper) | done | `r2d2_rl/runtime/rcs_sim_adapters.py` (`ScriptedAlignGraspPolicy`) |
 | LeRobot SO-follower / SO-leader calibration JSON | reserved | `r2d2_rl/calibration/` — for real-hardware connect |
 
 ## What is NOT yet implemented
 
 | Component | Notes |
 |---|---|
-| **Trained `align_grasp` checkpoint** | The training plumbing is in place; an actual SAC run still has to be executed (`python r2d2_rl/scripts/train_align_grasp.py --total-steps 100000`). Until then the executor uses the `ScriptedAlignGraspPolicy` placeholder. |
+| **RL `align_grasp` policy** | The previous SAC/BC training stack and learned-policy adapters have been removed; the RL pipeline is being rebuilt from scratch. Until then the executor uses the `ScriptedAlignGraspPolicy` placeholder. |
 | Multi-cube clutter scene for Eval 2 | The env supports a list of cubes; no Eval 2 specific runner script yet. |
 | Eval 3 multi-goal sequence runner script | `executor.run_sequence()` exists; no top-level driver script. |
 | Camera intrinsic + extrinsic calibration scripts | `Cam_calibration.py` is a WIP. Needed for real hardware deployment only — sim derives intrinsics from RCS camera fovy. |
