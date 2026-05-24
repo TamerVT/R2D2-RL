@@ -31,40 +31,39 @@ def compute_time_optimized_multiphase_reward(
     aligned_cube_quat, current_jaw_position, cube_initial_pos, cube_initial_quat,
     current_step, max_steps=120
 ):
-    A_MAX = 0.03    
+    # 1. Extract the rotation matrix first so we can use its vectors for the projection
+    rotation_matrix = R.from_quat(current_eef_quat).as_matrix()
     
-    # 1. Orientation Error Metric (SciPy format: [x, y, z, w])
+    # 2. Project the fingertip position along the positive y-axis (approx. 9.8 cm out)
+    tip_offset_distance = 0.02 # 0.0981274  fingertip apparently already handled by mujoco. 
+    # positive y-axis is towards the tip, subtract 2cm so it grabs cube.
+    fingertip_pos = current_eef_pos - (rotation_matrix[:, 1] * tip_offset_distance)
+    
+    # 3. Calculate orientation error
     dot_prod = np.clip(np.abs(np.sum(aligned_cube_quat * current_eef_quat)), 0.0, 1.0)
     theta_error = 2.0 * np.arccos(dot_prod)
     
-    # Isolate the true physical baseline distance to the cube center
-    distance_to_cube = np.linalg.norm(true_cube_pos - current_eef_pos)
+    # 4. Swap in fingertip_pos for the distance calculations
+    distance_to_cube = np.linalg.norm(true_cube_pos - fingertip_pos)
     
-    # 2. MONOMIAL APPROACH WEIGHT (Squared Decay)
-    approach_phase_weight = np.clip((distance_to_cube - 0.02) / 0.13, 0.0, 1.0)
-    a = A_MAX * (approach_phase_weight ** 2)
+    # 5. The activation zone now fires perfectly when the fingertips flank the cube
+    at_cube_intensity = np.exp(-(distance_to_cube / 0.003)**2)
     
-    # 3. LOCAL GRIPPER FRAME OFFSET PROJECTION
-    # Extract the current orientation matrix directly from the end-effector quaternion
-    rotation_matrix = R.from_quat(current_eef_quat).as_matrix()
-    
-    # Local Y-Axis ([:, 1]) is your physical longitudinal finger approach axis
-    local_approach_axis = rotation_matrix[:, 1]
+    # 6. Set the approach vector to point directly out of the fingertips (positive Z)
+    jaw_axis = rotation_matrix[:, 2]
     
     # THE GRIPPER-CENTRIC SHIFT: Project a virtual tool tracking point 
     # forward along the gripper's own look-vector.
-    shifted_gripper_pos = current_eef_pos + (local_approach_axis * a)
+    shifted_gripper_pos = fingertip_pos - (jaw_axis * distance_to_cube**2)
     
-    # 4. Gated Phase Rewards and Penalties
-    # Protection: current_jaw_position must be scaled [0, 1] to prevent sign flips open jaw is negative
-    jaw_closed_penalty = 2.0 * current_jaw_position * approach_phase_weight
+    # this is negative when the gripper is closed, positive when open.
+    jaw_closed_penalty = 5 * current_jaw_position * (1 - at_cube_intensity)
     
-    # The tracking norm now cleanly evaluates the actual cube position 
-    # against your advanced virtual gripper point.
-    reward_approach = -np.linalg.norm(true_cube_pos - shifted_gripper_pos) - (0.1 * theta_error)
+    # negative distance to cube
+    reward_approach = -20*np.linalg.norm(true_cube_pos - shifted_gripper_pos) - (0.1 * theta_error)
     
-    # Grasp confirmation check
-    reward_grasp = 2.0 * current_jaw_position if distance_to_cube < 0.02 else 0.0
+    # since negative is closed, we need to invert. Modifier: closeness to cube
+    reward_grasp = -2 * current_jaw_position * at_cube_intensity
     
     # 5. Lifting Validation
     reward_lift = 0.0
@@ -92,7 +91,6 @@ def get_geometric_state(env: Environment, site_id, cube_body_id, jaw_qpos_adr):
 
     to SciPy format [x, y, z, w].
     """
-    env.find_xy("blue")
     cube_xyz = env.data.xpos[cube_body_id].copy()
     cube_xmat = env.data.xmat[cube_body_id].reshape(3, 3)
     cube_quat_scipy = R.from_matrix(cube_xmat).as_quat()
@@ -121,7 +119,6 @@ def main_training_pipeline():
     # Enforce native object attribute registrations
     site_name = "robotgripper"
     site_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_SITE, site_name)
-    cube_body_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, "blue_cube_body")
     jaw_qpos_adr = env.model.joint("robot6").qposadr[0]
     
     agent = SACAgent(state_dim=8, action_dim=7)
@@ -154,10 +151,12 @@ def main_training_pipeline():
         env.reset_scene(randomize=["lights", "cubes"])
         env.robot_get(env.after_scan, -1)
         color = np.random.choice(env.colors)
+        
+        cube_body_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, color+"_cube_body")
         env.find_xy(color)
         env.getclose_to_cube(radius=0.05)  # Drop down onto upper staging hemisphere
         if record_this_episode:
-            video_path = os.path.join(video_dir, f"episode_{episode:03d}.mp4")
+            video_path = os.path.join(video_dir, f"episode_coordsnegj{episode:03d}.mp4")
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
             video_writer = cv2.VideoWriter(video_path, fourcc, 25.0, (640, 480))
             print(color)
@@ -258,8 +257,8 @@ def main_training_pipeline():
         
         # Backup weights checkpoint tracking models sequentially
         if (episode + 1) % 50 == 0:
-            torch.save(agent.actor.state_dict(), os.path.join(checkpoint_dir, f"sac_actor_ep{episode+1:03d}.pth"))
-            torch.save(agent.critic.state_dict(), os.path.join(checkpoint_dir, f"sac_critic_ep{episode+1:03d}.pth"))
+            torch.save(agent.actor.state_dict(), os.path.join(checkpoint_dir, f"sac_actor_coordsnegj{episode+1:03d}.pth"))
+            torch.save(agent.critic.state_dict(), os.path.join(checkpoint_dir, f"sac_critic_coordsnegj{episode+1:03d}.pth"))
 
 if __name__ == "__main__":
     main_training_pipeline()

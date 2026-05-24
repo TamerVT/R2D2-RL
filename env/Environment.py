@@ -4,7 +4,7 @@ Created on Thu May 21 18:58:56 2026
 
 @author: felix
 """
-
+import sys
 import mujoco
 import numpy as np
 import copy
@@ -13,6 +13,9 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.append(str(PROJECT_ROOT))
 from env.UTIL_env import randomize_lights_method
 from env.UTIL_cube import randomize_cube_positions_method
 from env.calibrate_colors import detect_all
@@ -598,7 +601,18 @@ class Environment:
         
     
 if __name__ == "__main__":
-    env = Environment(render_scene=True, render_roboteye=True)
+    env = Environment(render_scene=True, render_roboteye=False)
+    site_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_SITE, "robotgripper")
+    eef_xmat = env.data.site_xmat[site_id].reshape(3, 3)
+
+    x_axis_world = eef_xmat[:, 0]  # Local X projected into world coordinates
+    y_axis_world = eef_xmat[:, 1]  # Local Y projected into world coordinates
+    z_axis_world = eef_xmat[:, 2]  # Local Z projected into world coordinates
+    
+    print(f"--- Gripper Axis Directions in World Frame ---")
+    print(f"X-Axis Vector: {x_axis_world}")
+    print(f"Y-Axis Vector: {y_axis_world}")
+    print(f"Z-Axis Vector: {z_axis_world}")
     input("Press enter to stop")
 
     

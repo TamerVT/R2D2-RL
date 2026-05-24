@@ -125,7 +125,7 @@ def run_policy_evaluation(checkpoint_path, num_tests=20, max_steps=120):
         # 5. Snap your 4-DoF tracking framework to the 15cm staging envelope
         print(f"\n--- Test Setup {test_idx+1}/{num_tests} | Target Color: {selected_color.upper()} ---")
         try:
-            env.getclose_to_cube(radius=0.15)
+            env.getclose_to_cube(radius=0.05)
         except RuntimeError as e:
             print(f"[IK Warning] Staging setup failed to find valid path: {e}. Skipping run.")
             continue
@@ -186,5 +186,5 @@ def run_policy_evaluation(checkpoint_path, num_tests=20, max_steps=120):
 
 if __name__ == "__main__":
     # Point this to the actor checkpoint file you wish to stress-test
-    CHECKPOINT = "./checkpoints/sac_actor_ep500.pth"
+    CHECKPOINT = "./checkpoints/sac_actor_epbal150.pth"
     run_policy_evaluation(checkpoint_path=CHECKPOINT, num_tests=10)
