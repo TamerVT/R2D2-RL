@@ -56,7 +56,7 @@ def randomize_cube_positions_method(
     rng = np.random.default_rng(seed)
 
     # 1. Hardcoded reach and operational environment constants
-    reach = 0.45
+    reach = 0.4
     surface_z = 0.0
     base_body_name = "robotbase"
     robot_body_prefix = "robot"

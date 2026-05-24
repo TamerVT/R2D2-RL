@@ -238,7 +238,7 @@ class Environment:
         #     self.colorcalib = self.run_chromatic_calibration()
         # self.cubexy = findxy_backend(self, color)
         
-        body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, 'blue_cube_body')
+        body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, color+'_cube_body')
         ground_truth_xyz = self.data.xpos[body_id].copy()
         
         self.cubexy = ground_truth_xyz[:2]
@@ -293,7 +293,7 @@ class Environment:
                     )
 
                     # Filter unfeasible positions that the arm physically can't stretch to reach
-                    if spatial_error > 0.005:
+                    if spatial_error > 0.015:
                         continue
 
                     # Selection Cost: Prioritize minimal joint travel from current posture

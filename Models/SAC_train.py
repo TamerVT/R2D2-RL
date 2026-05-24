@@ -28,45 +28,60 @@ import torch
 # =============================================================================
 def compute_time_optimized_multiphase_reward(
     true_cube_pos, true_cube_quat, current_eef_pos, current_eef_quat, 
-    aligned_cube_quat, current_jaw_position, cube_initial_pos, cube_initial_quat
+    aligned_cube_quat, current_jaw_position, cube_initial_pos, cube_initial_quat,
+    current_step, max_steps=120
 ):
-    OFFSET_TIP = 0.08  
-    A_MAX = 0.15       
+    A_MAX = 0.03    
     
-    # Orientation Error Metric
+    # 1. Orientation Error Metric (SciPy format: [x, y, z, w])
     dot_prod = np.clip(np.abs(np.sum(aligned_cube_quat * current_eef_quat)), 0.0, 1.0)
     theta_error = 2.0 * np.arccos(dot_prod)
     
-    # Extract structural longitudinal approach axis (Local Y-Axis for SO-101 site)
-    approach_axis = R.from_quat(current_eef_quat).as_matrix()[:, 1]
+    # Isolate the true physical baseline distance to the cube center
+    distance_to_cube = np.linalg.norm(true_cube_pos - current_eef_pos)
     
-    # Calculate physical tool tip projection center
-    physical_gripper_center = current_eef_pos + (approach_axis * OFFSET_TIP)
-    distance_to_cube = np.linalg.norm(true_cube_pos - physical_gripper_center)
+    # 2. MONOMIAL APPROACH WEIGHT (Squared Decay)
+    approach_phase_weight = np.clip((distance_to_cube - 0.02) / 0.13, 0.0, 1.0)
+    a = A_MAX * (approach_phase_weight ** 2)
     
-    # Smooth Waypoint Logic: Waypoint matches cube position at close range
-    approach_phase_weight = np.clip((distance_to_cube - 0.02) / 0.10, 0.0, 1.0)
-    a = A_MAX * approach_phase_weight
-    x_offs = true_cube_pos + (approach_axis * a)
+    # 3. LOCAL GRIPPER FRAME OFFSET PROJECTION
+    # Extract the current orientation matrix directly from the end-effector quaternion
+    rotation_matrix = R.from_quat(current_eef_quat).as_matrix()
     
-    # Gated Phase Rewards and Penalties
-    jaw_closed_penalty = -2.0 * current_jaw_position * approach_phase_weight
-    reward_approach = -np.linalg.norm(physical_gripper_center - x_offs) - (0.1 * theta_error)
+    # Local Y-Axis ([:, 1]) is your physical longitudinal finger approach axis
+    local_approach_axis = rotation_matrix[:, 1]
+    
+    # THE GRIPPER-CENTRIC SHIFT: Project a virtual tool tracking point 
+    # forward along the gripper's own look-vector.
+    shifted_gripper_pos = current_eef_pos + (local_approach_axis * a)
+    
+    # 4. Gated Phase Rewards and Penalties
+    # Protection: current_jaw_position must be scaled [0, 1] to prevent sign flips open jaw is negative
+    jaw_closed_penalty = 2.0 * current_jaw_position * approach_phase_weight
+    
+    # The tracking norm now cleanly evaluates the actual cube position 
+    # against your advanced virtual gripper point.
+    reward_approach = -np.linalg.norm(true_cube_pos - shifted_gripper_pos) - (0.1 * theta_error)
+    
+    # Grasp confirmation check
     reward_grasp = 2.0 * current_jaw_position if distance_to_cube < 0.02 else 0.0
     
-    # Lifting validation metrics
+    # 5. Lifting Validation
     reward_lift = 0.0
     cube_roll_penalty = 0.0
     z_delta = true_cube_pos[2] - cube_initial_pos[2]
     
-    if z_delta > 0.003: 
+    if z_delta > 0.003:
         reward_lift += 10.0 * z_delta
         euler_angles = np.abs((R.from_quat(cube_initial_quat).inv() * R.from_quat(true_cube_quat)).as_euler('xyz', degrees=True))
         tilt_x = np.min([euler_angles[0] % 90, 90 - (euler_angles[0] % 90)])
         tilt_y = np.min([euler_angles[1] % 90, 90 - (euler_angles[1] % 90)])
         cube_roll_penalty = -0.05 * (tilt_x + tilt_y)
 
-    return reward_approach + jaw_closed_penalty + reward_grasp + reward_lift + cube_roll_penalty - 0.05
+    # Dynamic time optimization step penalty
+    time_penalty = -0.05 - (0.05 * (current_step / max_steps))
+
+    return reward_approach + jaw_closed_penalty + reward_grasp + reward_lift + cube_roll_penalty + time_penalty
 
 
 # =============================================================================
@@ -134,17 +149,18 @@ def main_training_pipeline():
         record_this_episode = (episode == 0) or ((episode + 1) % 50 == 0)
         video_writer = None
         
+        
+
+        env.reset_scene(randomize=["lights", "cubes"])
+        env.robot_get(env.after_scan, -1)
+        color = np.random.choice(env.colors)
+        env.find_xy(color)
+        env.getclose_to_cube(radius=0.05)  # Drop down onto upper staging hemisphere
         if record_this_episode:
             video_path = os.path.join(video_dir, f"episode_{episode:03d}.mp4")
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
             video_writer = cv2.VideoWriter(video_path, fourcc, 25.0, (640, 480))
-
-        env.reset_scene(randomize=["lights", "cubes"])
-        env.robot_get(env.after_scan, 1)
-        color = np.random.choice(env.colors)
-        env.find_xy(color)
-        env.getclose_to_cube(radius=0.15)  # Drop down onto upper staging hemisphere
-        
+            print(color)
         # Capture baseline anchor configurations for this episode's lifting checks
         state, cube_init_pos, cube_init_quat, eef_xyz, eef_quat = get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr)
         current_euler = R.from_quat(eef_quat).as_euler('xyz')
@@ -192,7 +208,8 @@ def main_training_pipeline():
             current_jaw_pos = next_state[-1]
             reward = compute_time_optimized_multiphase_reward(
                 live_cube_pos, live_cube_quat, next_eef_xyz, next_eef_quat,
-                aligned_cube_quat, current_jaw_pos, cube_init_pos, cube_init_quat
+                aligned_cube_quat, current_jaw_pos, cube_init_pos, cube_init_quat,
+                current_step=step, max_steps=max_steps_per_episode
             )
             
             # Task evaluation termination checks
