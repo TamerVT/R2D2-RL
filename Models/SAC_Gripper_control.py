@@ -56,7 +56,7 @@ class SymmetricCubeAligner:
 # 2. SAC NEURAL NETWORK ARCHITECTURES (hidden_dim = 256)
 # =============================================================================
 class TwinCritic(nn.Module):
-    def __init__(self, state_dim=8, action_dim=7, hidden_dim=256):
+    def __init__(self, state_dim=7, action_dim=7, hidden_dim=256):
         super().__init__()
         self.q1 = nn.Sequential(
             nn.Linear(state_dim + action_dim, hidden_dim), nn.ReLU(),
@@ -75,7 +75,7 @@ class TwinCritic(nn.Module):
 
 
 class GaussianActor(nn.Module):
-    def __init__(self, state_dim=8, action_dim=7, hidden_dim=256):
+    def __init__(self, state_dim=7, action_dim=7, hidden_dim=256):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(state_dim, hidden_dim), nn.ReLU(),
@@ -100,18 +100,31 @@ class GaussianActor(nn.Module):
 
 
 class SACAgent:
-    def __init__(self, state_dim=8, action_dim=7, lr=3e-4, gamma=0.99, tau=0.005, alpha=0.2):
+    def __init__(self, state_dim=7, action_dim=7, lr=3e-4, gamma=0.99, tau=0.005):
         self.gamma = gamma
         self.tau = tau
-        self.alpha = alpha
+        
+        # 1. Target entropy heuristic (negative of action dimension)
+        self.target_entropy = -float(action_dim)
+        
+        # 2. Initialize log_alpha as a learnable tensor parameter
+        self.log_alpha = torch.zeros(1, requires_grad=True, device=device)
+        self.alpha_opt = optim.Adam([self.log_alpha], lr=lr)
 
+        # Networks
         self.actor = GaussianActor(state_dim, action_dim).to(device)
         self.critic = TwinCritic(state_dim, action_dim).to(device)
         self.critic_target = TwinCritic(state_dim, action_dim).to(device)
         self.critic_target.load_state_dict(self.critic.state_dict())
 
+        # Optimizers
         self.actor_opt = optim.Adam(self.actor.parameters(), lr=lr)
         self.critic_opt = optim.Adam(self.critic.parameters(), lr=lr)
+
+    # FIX 1: Move the property out of __init__ to the class level
+    @property
+    def alpha(self):
+        return self.log_alpha.exp()
 
     def select_action(self, state, evaluate=False):
         state = torch.FloatTensor(state).unsqueeze(0).to(device)
@@ -127,10 +140,10 @@ class SACAgent:
         if len(replay_buffer) < batch_size:
             return
         states, actions, rewards, next_states, dones = replay_buffer.sample(batch_size)
-
         with torch.no_grad():
             next_actions, next_log_pi = self.actor.sample_action(next_states)
             target_q1, target_q2 = self.critic_target(next_states, next_actions)
+            # Use self.alpha dynamically
             target_q = torch.min(target_q1, target_q2) - self.alpha * next_log_pi
             y_target = rewards + (1 - dones) * self.gamma * target_q
 
@@ -140,14 +153,23 @@ class SACAgent:
         self.critic_opt.zero_grad()
         critic_loss.backward()
         self.critic_opt.step()
-
+        
         new_actions, log_pi = self.actor.sample_action(states)
         q1_new, q2_new = self.critic(states, new_actions)
-        actor_loss = ((self.alpha * log_pi) - torch.min(q1_new, q2_new)).mean()
+        
+        # Calculate policy loss against the minimum critic prediction
+        actor_loss = ((self.alpha.detach() * log_pi) - torch.min(q1_new, q2_new)).mean()
 
         self.actor_opt.zero_grad()
         actor_loss.backward()
         self.actor_opt.step()
+
+        # Detach log_pi to prevent gradients from leaking back into the actor network
+        alpha_loss = -(self.log_alpha * (log_pi + self.target_entropy).detach()).mean()
+        
+        self.alpha_opt.zero_grad()
+        alpha_loss.backward()
+        self.alpha_opt.step()
 
         for target, param in zip(self.critic_target.parameters(), self.critic.parameters()):
             target.data.copy_(target.data * (1.0 - self.tau) + param.data * self.tau)

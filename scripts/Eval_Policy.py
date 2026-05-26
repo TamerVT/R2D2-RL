@@ -20,7 +20,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 
 from env.Environment import Environment
-
+# FIX: Import the SymmetricCubeAligner to handle the 7D relative orientation space
+from Models.SAC_Gripper_control import SymmetricCubeAligner, SACAgent 
 # Force system device matching to match training hardware
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -28,7 +29,7 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # 1. ACTOR ARCHITECTURE MATCHING DESIGN
 # =============================================================================
 class GaussianActor(nn.Module):
-    def __init__(self, state_dim=8, action_dim=7, hidden_dim=256):
+    def __init__(self, state_dim=7, action_dim=7, hidden_dim=256):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(state_dim, hidden_dim), nn.ReLU(),
@@ -52,11 +53,11 @@ class GaussianActor(nn.Module):
 
 
 # =============================================================================
-# 2. STATE EXTRACTION LAYER
+# 2. STATE EXTRACTION LAYER (UPDATED TO MATCH YOUR 7D TRAINING ALIGNMENT)
 # =============================================================================
-def get_geometric_state(env: Environment, site_id, cube_body_id, jaw_qpos_adr, color_name):
-    """Compiles the 8D bottleneck state representation tracking relative positions 
-    and orientations using SciPy conventions [x, y, z, w].
+def get_geometric_state(env: Environment, site_id, cube_body_id, jaw_qpos_adr, color_name, aligner):
+    """Compiles the 7D relative state representation tracking relative positions 
+    and relative Euler angle deviations using the SymmetricCubeAligner.
     """
     env.find_xy(color_name)
     cube_xyz = env.data.xpos[cube_body_id].copy()
@@ -71,11 +72,19 @@ def get_geometric_state(env: Environment, site_id, cube_body_id, jaw_qpos_adr, c
     mujoco.mju_mat2Quat(mj_quat, eef_xmat.flatten())
     eef_quat_scipy = np.array([mj_quat[1], mj_quat[2], mj_quat[3], mj_quat[0]])
     
+    # 1. Compute relative translation vector
     rel_xyz = cube_xyz - eef_xyz
+    
+    # 2. Extract closest symmetry and map relative Euler angles without affecting coordinates
+    aligned_cube_quat = aligner.get_closest_symmetry(cube_quat_scipy, eef_quat_scipy)
+    rel_rotation = R.from_quat(eef_quat_scipy).inv() * R.from_quat(aligned_cube_quat)
+    rel_euler = rel_rotation.as_euler('xyz') 
+    
     current_jaw_pos = env.data.qpos[jaw_qpos_adr]
     
-    state = np.concatenate([rel_xyz, eef_quat_scipy, [current_jaw_pos]])
-    return state, cube_xyz, cube_quat_scipy, eef_xyz, eef_quat_scipy
+    # Clean 7D State vector configuration: 3 (rel_xyz) + 3 (rel_euler) + 1 (jaw) = 7
+    state = np.concatenate([rel_xyz, rel_euler, [current_jaw_pos]])
+    return state, cube_xyz, cube_quat_scipy, eef_xyz, eef_quat_scipy, aligned_cube_quat
 
 
 # =============================================================================
@@ -89,8 +98,10 @@ def run_policy_evaluation(checkpoint_path, num_tests=20, max_steps=120):
     site_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_SITE, site_name)
     jaw_qpos_adr = env.model.joint("robot6").qposadr[0]
     
-    # Instantiate actor and load saved parameter checkpoints
-    actor = GaussianActor(state_dim=8, action_dim=7, hidden_dim=256).to(device)
+    # Instantiate actor, aligner, and load saved parameter checkpoints
+    actor = GaussianActor(state_dim=7, action_dim=7, hidden_dim=256).to(device)
+    aligner = SymmetricCubeAligner()
+    
     if not os.path.exists(checkpoint_path):
         raise FileNotFoundError(f"Specified checkpoint not found: {checkpoint_path}")
         
@@ -131,7 +142,10 @@ def run_policy_evaluation(checkpoint_path, num_tests=20, max_steps=120):
             continue
             
         # --- THE ACTOR TAKES OVER ---
-        state, cube_init_pos, _, eef_xyz, eef_quat = get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr, selected_color)
+        # FIX: Updated to accept and unpack with the aligner structure
+        state, cube_init_pos, _, eef_xyz, eef_quat, _ = get_geometric_state(
+            env, site_id, cube_body_id, jaw_qpos_adr, selected_color, aligner
+        )
         current_euler = R.from_quat(eef_quat).as_euler('xyz')
         
         test_success = False
@@ -158,10 +172,12 @@ def run_policy_evaluation(checkpoint_path, num_tests=20, max_steps=120):
             except (np.linalg.LinAlgError, ValueError):
                 continue
             
-            # Fetch fresh state evaluations
-            state, live_cube_pos, _, next_eef_xyz, next_eef_quat = get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr, selected_color)
+            # FIX: Fetch fresh 7D relative states safely inside tracking steps
+            state, live_cube_pos, _, next_eef_xyz, next_eef_quat, _ = get_geometric_state(
+                env, site_id, cube_body_id, jaw_qpos_adr, selected_color, aligner
+            )
             
-            # Update transformation tracking hooks
+            # Update transformation tracking hooks (maintaining your coordinate flow)
             eef_xyz = next_eef_xyz
             current_euler = target_euler
             
@@ -186,5 +202,5 @@ def run_policy_evaluation(checkpoint_path, num_tests=20, max_steps=120):
 
 if __name__ == "__main__":
     # Point this to the actor checkpoint file you wish to stress-test
-    CHECKPOINT = "./checkpoints/sac_actor_epbal150.pth"
+    CHECKPOINT = "./checkpoints/Figgdichsac_actor_1000.pth"
     run_policy_evaluation(checkpoint_path=CHECKPOINT, num_tests=10)

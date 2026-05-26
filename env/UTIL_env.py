@@ -26,9 +26,9 @@ def randomize_lights_method(self, n_lights: int = 3):
     # 1) Hardcoded Domain Randomization Boundaries
     radius_xy = (0.2, 1.2)
     height = (0.5, 2.0)
-    diffuse_range = (0.1, 0.7)
-    ambient_range = (0.0, 0.08)
-    specular_range = (0.01, 0.4)
+    diffuse_range = (0.5, 0.7)
+    ambient_range = (0.02, 0.08)
+    specular_range = (0.2, 0.4)
     target = (0.0, 0.0, 0.0)
     allow_spotlights = True
 

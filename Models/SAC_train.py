@@ -26,49 +26,77 @@ import torch
 # =============================================================================
 # 3. CORRECTED MULTIPHASE REWARD FUNCTION
 # =============================================================================
+
+name = 'smallerbatch_'
 def compute_time_optimized_multiphase_reward(
-    true_cube_pos, true_cube_quat, current_eef_pos, current_eef_quat, 
-    aligned_cube_quat, current_jaw_position, cube_initial_pos, cube_initial_quat,
-    current_step, max_steps=120
+    true_cube_pos, true_cube_quat, current_eef_pos, current_eef_quat,
+    init_ee_pos_shifted, env,
+    current_jaw_position, cube_initial_pos, cube_initial_quat, aligned_cube_quat, 
+    time
 ):
-    # 1. Extract the rotation matrix first so we can use its vectors for the projection
+    # get orientation of gripper in world cts
     rotation_matrix = R.from_quat(current_eef_quat).as_matrix()
+    # define offsets
+    tip_offset_distance = 0.01
+    tip_offset_jaw = 0.01
+    # eef_pos is already set to fingertip
+    y_axis = rotation_matrix @ np.array([0, 1, 0]) # points toward fingertip (world coords)
+    jaw_axis = rotation_matrix @ np.array([0, 0, 1]) # points inside the jaw (world coords)
+    # shifted fingetip coordinates (world)
+    fingertip_pos = current_eef_pos - (y_axis * tip_offset_distance) + (jaw_axis*tip_offset_jaw)
     
-    # 2. Project the fingertip position along the positive y-axis (approx. 9.8 cm out)
-    tip_offset_distance = 0.02 # 0.0981274  fingertip apparently already handled by mujoco. 
-    # positive y-axis is towards the tip, subtract 2cm so it grabs cube.
-    fingertip_pos = current_eef_pos - (rotation_matrix[:, 1] * tip_offset_distance)
-    
-    # 3. Calculate orientation error
-    dot_prod = np.clip(np.abs(np.sum(aligned_cube_quat * current_eef_quat)), 0.0, 1.0)
-    theta_error = 2.0 * np.arccos(dot_prod)
-    
-    # 4. Swap in fingertip_pos for the distance calculations
     distance_to_cube = np.linalg.norm(true_cube_pos - fingertip_pos)
+    at_cube_intensity = np.exp(-(distance_to_cube / 0.01)**2)
     
-    # 5. The activation zone now fires perfectly when the fingertips flank the cube
-    at_cube_intensity = np.exp(-(distance_to_cube / 0.003)**2)
-    
-    # 6. Set the approach vector to point directly out of the fingertips (positive Z)
-    jaw_axis = rotation_matrix[:, 2]
-    
-    # THE GRIPPER-CENTRIC SHIFT: Project a virtual tool tracking point 
-    # forward along the gripper's own look-vector.
-    shifted_gripper_pos = fingertip_pos - (jaw_axis * distance_to_cube**2)
-    
-    # this is negative when the gripper is closed, positive when open.
+    # shift gripper position dynamically such that approaches from wrong side are penalized
+    shifted_gripper_pos = fingertip_pos + (jaw_axis * distance_to_cube**3) # moves the shifted position inside the jaw
+    # approach with closed jaw penalty
     jaw_closed_penalty = 5 * current_jaw_position * (1 - at_cube_intensity)
     
-    # negative distance to cube
-    reward_approach = -20*np.linalg.norm(true_cube_pos - shifted_gripper_pos) - (0.1 * theta_error)
+    # tracking error
+    tracking_error = np.linalg.norm(true_cube_pos - shifted_gripper_pos)
+
+    # exponential tunnel reward. Is positive as tracking error -> 0
+    # calculates the normal deviation from the direct approach vector for the 
+    # dynamically shifted position.
+    direction_to_cube = true_cube_pos - init_ee_pos_shifted # world coords
+    normed_opt_dir = direction_to_cube/(np.linalg.norm(direction_to_cube)+1e-8)
+    current_vec = shifted_gripper_pos - init_ee_pos_shifted
+    t = np.dot(current_vec, normed_opt_dir)
+    t_clamped = np.clip(t, 0.0, np.linalg.norm(direction_to_cube))
+    normal_vec = current_vec - (t_clamped * normed_opt_dir)
+    normal_deviation = np.linalg.norm(normal_vec)
+    # penalty from leaving optimal approach vector
+    penalty_tunnel = np.clip(-1.5 * (np.exp(20 * normal_deviation) - 1), -5, 0)
     
-    # since negative is closed, we need to invert. Modifier: closeness to cube
-    reward_grasp = -2 * current_jaw_position * at_cube_intensity
+    # approach reward
+    clamped_track_err = np.clip(tracking_error, 0.0, 0.15)
+    penalty_approach = -5.0 * (np.exp(1 * clamped_track_err) - 1)
+    reward_approach = -20*tracking_error
     
-    # 5. Lifting Validation
+    #orientation error and vertical end effector biad
+    tilt_error = -y_axis[2] # finger axis would be pointing down, and be always negative when correctly aligned
+    dot_prod = np.clip(np.abs(np.sum(aligned_cube_quat * current_eef_quat)), 0.0, 1.0)
+    theta_error = 2.0 * np.arccos(dot_prod)
+    reward_orientation = -0.1 * theta_error + 0.2*tilt_error
+    
+    # calculate actuator forces
+    actuator_torques = env.data.qfrc_actuator[:-1].copy()
+    penalty_force = -0.001 * np.sum(np.square(actuator_torques))
+    
+    reward_grasp = 2 * (1.74533 - current_jaw_position) * at_cube_intensity
+    
+    # Lifting Validation
     reward_lift = 0.0
     cube_roll_penalty = 0.0
     z_delta = true_cube_pos[2] - cube_initial_pos[2]
+    if z_delta < 0.0:
+        cube_negz_penalty = np.clip(-2000.0 * abs(z_delta), -50.0, 0.0)
+    else:
+        cube_negz_penalty = 0.0
+    
+    xy_drift = np.linalg.norm(true_cube_pos[:2] - cube_initial_pos[:2])
+    cube_xy_penalty = -50.0 * xy_drift
     
     if z_delta > 0.003:
         reward_lift += 10.0 * z_delta
@@ -77,20 +105,32 @@ def compute_time_optimized_multiphase_reward(
         tilt_y = np.min([euler_angles[1] % 90, 90 - (euler_angles[1] % 90)])
         cube_roll_penalty = -0.05 * (tilt_x + tilt_y)
 
-    # Dynamic time optimization step penalty
-    time_penalty = -0.05 - (0.05 * (current_step / max_steps))
+    time_penalty = -0.01*time
+    
+    '''print(
+        f"reward_approach {reward_approach} \n"
+        f"jaw_closed_penalty {jaw_closed_penalty} \n"
+        f"reward_grasp {reward_grasp} \n"
+        f"reward_lift {reward_lift} \n"
+        f"reward_orientation {reward_orientation} \n"
+        f"cube_roll_penalty {cube_roll_penalty} \n"
+        f"time_penalty {time_penalty} \n"
+        f"penalty_tunnel {penalty_tunnel} \n"
+        f"cube_xy_penalty {cube_xy_penalty} \n"
+        f"penalty_approach {penalty_approach} \n \n"
+        "========================================"
+    )'''
+    return (reward_approach + jaw_closed_penalty + reward_grasp + reward_lift + reward_orientation
+            + cube_roll_penalty + time_penalty + penalty_tunnel + cube_xy_penalty + penalty_approach + cube_negz_penalty + penalty_force)
 
-    return reward_approach + jaw_closed_penalty + reward_grasp + reward_lift + cube_roll_penalty + time_penalty
+
 
 
 # =============================================================================
 # 4. DATA EXTRACTION LAYER
 # =============================================================================
-def get_geometric_state(env: Environment, site_id, cube_body_id, jaw_qpos_adr):
-    """Compiles the 8D bottleneck state representation standardizing orientations 
-
-    to SciPy format [x, y, z, w].
-    """
+def get_geometric_state(env: Environment, site_id, cube_body_id, jaw_qpos_adr, aligner):
+    """Compiles a 7D relative state representation [rel_xyz, rel_euler, jaw_pos]"""
     cube_xyz = env.data.xpos[cube_body_id].copy()
     cube_xmat = env.data.xmat[cube_body_id].reshape(3, 3)
     cube_quat_scipy = R.from_matrix(cube_xmat).as_quat()
@@ -103,11 +143,19 @@ def get_geometric_state(env: Environment, site_id, cube_body_id, jaw_qpos_adr):
     mujoco.mju_mat2Quat(mj_quat, eef_xmat.flatten())
     eef_quat_scipy = np.array([mj_quat[1], mj_quat[2], mj_quat[3], mj_quat[0]])
     
+    # 1. Compute relative translation vector
     rel_xyz = cube_xyz - eef_xyz
+    
+    # 2. Find the closest cube symmetry and calculate relative orientation angles
+    aligned_cube_quat = aligner.get_closest_symmetry(cube_quat_scipy, eef_quat_scipy)
+    rel_rotation = R.from_quat(eef_quat_scipy).inv() * R.from_quat(aligned_cube_quat)
+    rel_euler = rel_rotation.as_euler('xyz') # 3 dimensional relative tracking error
+    
     current_jaw_pos = env.data.qpos[jaw_qpos_adr]
     
-    state = np.concatenate([rel_xyz, eef_quat_scipy, [current_jaw_pos]])
-    return state, cube_xyz, cube_quat_scipy, eef_xyz, eef_quat_scipy
+    # New 7D State vector configuration
+    state = np.concatenate([rel_xyz, rel_euler, [current_jaw_pos]])
+    return state, cube_xyz, cube_quat_scipy, eef_xyz, eef_quat_scipy, aligned_cube_quat
 
 
 # =============================================================================
@@ -121,7 +169,7 @@ def main_training_pipeline():
     site_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_SITE, site_name)
     jaw_qpos_adr = env.model.joint("robot6").qposadr[0]
     
-    agent = SACAgent(state_dim=8, action_dim=7)
+    agent = SACAgent(state_dim=7, action_dim=7)
     buffer = ReplayBuffer(capacity=100000)
     aligner = SymmetricCubeAligner()
     
@@ -133,14 +181,14 @@ def main_training_pipeline():
     metadata_filepath = os.path.join(vision_dump_dir, "metadata.jsonl")
     
     total_episodes = 1000
-    max_steps_per_episode = 120
+    max_steps_per_episode = 160
     batch_size = 64
     
-    max_translation_delta = 0.015  # 1.5 cm step limit
-    max_rotation_delta = 0.05      # ~3 degrees step limit
+    max_translation_delta = 0.005  # 1.5 cm step limit
+    max_rotation_delta = 0.03    # ~3 degrees step limit
     visual_record_index = 40000
 
-    print("[Training] Pipeline fully integrated. Launching training loops...")
+    print("[Training] Launching training loops...")
 
     for episode in range(total_episodes):
         record_this_episode = (episode == 0) or ((episode + 1) % 50 == 0)
@@ -149,23 +197,37 @@ def main_training_pipeline():
         
 
         env.reset_scene(randomize=["lights", "cubes"])
-        env.robot_get(env.after_scan, -1)
+        # env.robot_get(env.after_scan, -1)
         color = np.random.choice(env.colors)
-        
+        #print('[color] ', color)
         cube_body_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, color+"_cube_body")
         env.find_xy(color)
-        env.getclose_to_cube(radius=0.05)  # Drop down onto upper staging hemisphere
+        try:
+            env.robot_set(env.after_scan, -1)
+            env.simulate_scene(env.after_scan, -1)
+            env.robot_set_close_to_cube(radius=0.03, gripper_action=1.74533)
+            env.simulate_scene(env.data.qpos[jaw_qpos_adr - 5 : jaw_qpos_adr], 1.74533)
+        except:
+            print('initial cube unreachable')
+            continue
+        # env.getclose_to_cube(radius=0.05)  # Drop down onto upper staging hemisphere
         if record_this_episode:
-            video_path = os.path.join(video_dir, f"episode_coordsnegj{episode:03d}.mp4")
+            video_path = os.path.join(video_dir, name+f"episode_{episode:03d}.mp4")
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
             video_writer = cv2.VideoWriter(video_path, fourcc, 25.0, (640, 480))
             print(color)
         # Capture baseline anchor configurations for this episode's lifting checks
-        state, cube_init_pos, cube_init_quat, eef_xyz, eef_quat = get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr)
-        current_euler = R.from_quat(eef_quat).as_euler('xyz')
+        state, cube_init_pos, cube_init_quat, eef_xyz, eef_quat, _ = get_geometric_state(
+            env, site_id, cube_body_id, jaw_qpos_adr, aligner
+        )
+
+        init_matrix = R.from_quat(eef_quat).as_matrix()
+        init_jaw_axis = init_matrix @ np.array([1, 0, 0])
+        init_dist_to_cube = np.linalg.norm(cube_init_pos - eef_xyz)
+        init_ee_pos_shifted = eef_xyz + (init_jaw_axis * init_dist_to_cube**3)
         
         episode_reward = 0
-        
+        time_elapsed = 0
         for step in range(max_steps_per_episode):
             # Render video frame if active loop cadence requires it
             if record_this_episode and video_writer is not None:
@@ -184,43 +246,44 @@ def main_training_pipeline():
             gripper_action = action[6]
             
             target_xyz = eef_xyz + delta_xyz
-            target_euler = current_euler + delta_euler
-            target_quat = R.from_euler('xyz', target_euler).as_quat()
+            current_rot = R.from_quat(eef_quat)
+            delta_rot = R.from_euler('xyz', delta_euler)
+            target_quat = (current_rot * delta_rot).as_quat()
             
             target_pose = np.concatenate([target_xyz, target_quat])
             
             try:
                 target_joints, residual = env.ik_solver_6dof(target_pose, site_name=site_name)
-                env.robot_get(target_joints, gripper_action)
+                steps = env.robot_get(target_joints, gripper_action, num_steps = 10)
                 env.simulate_scene(target_joints, gripper_action)
             except (np.linalg.LinAlgError, ValueError):
-                continue
+                print('cube unreachable')
+                break
             
-            # Fetch the next state
-            next_state, live_cube_pos, live_cube_quat, next_eef_xyz, next_eef_quat = get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr)
-            
-            # Process closest cube structural symmetry mapping matrices
-            aligned_cube_quat = aligner.get_closest_symmetry(live_cube_quat, next_eef_quat)
-            
-            # Compute time-optimized multi-phase rewards
-            spatial_error = np.linalg.norm(next_state[:3])
+            # CLEAN FIX: Only call this ONCE per step, passing the aligner directly inside
+            # UNPACK ALIGNED QUAT: Replaces the trailing underscore with the symmetry variable
+            next_state, live_cube_pos, live_cube_quat, next_eef_xyz, next_eef_quat, aligned_cube_quat = get_geometric_state(
+                env, site_id, cube_body_id, jaw_qpos_adr, aligner
+            )
+            time_elapsed += steps * 0.04
+            # Compute time-optimized multi-phase rewards (no orientation matrix needed here anymore!)
             current_jaw_pos = next_state[-1]
             reward = compute_time_optimized_multiphase_reward(
                 live_cube_pos, live_cube_quat, next_eef_xyz, next_eef_quat,
-                aligned_cube_quat, current_jaw_pos, cube_init_pos, cube_init_quat,
-                current_step=step, max_steps=max_steps_per_episode
+                init_ee_pos_shifted, env,
+                current_jaw_pos, cube_init_pos, cube_init_quat, aligned_cube_quat,
+                time_elapsed
             )
             
             # Task evaluation termination checks
             z_lift_delta = live_cube_pos[2] - cube_init_pos[2]
-            done = bool(z_lift_delta > 0.05)  # Terminate if successfully lifted 5 cm
+            done = bool(z_lift_delta > 0.05)
             
             # --- VISION HEAD DATA ACQUISITION PASSTHROUGH ---
-            if step % 5 == 0:
+            if False:#step % 200 == 0:
                 img_name = f"sample_{visual_record_index:05d}_edge.png"
-                processed_bgr = env.Cam_color_corrected()
-                gray_frame = cv2.cvtColor(processed_bgr, cv2.COLOR_BGR2GRAY)
-                cv2.imwrite(os.path.join(vision_dump_dir, img_name), gray_frame)
+                preprocessed_gray = env.Cam_preprocessed()
+                cv2.imwrite(os.path.join(vision_dump_dir, img_name), preprocessed_gray)
                 
                 noisy_xy = env.cubexy + np.random.uniform(-0.03, 0.03, size=2)
                 
@@ -238,8 +301,7 @@ def main_training_pipeline():
             # Update variables for the next step execution pass
             state = next_state
             eef_xyz = next_eef_xyz
-            current_quat = next_eef_quat
-            current_euler = target_euler
+            eef_quat = next_eef_quat
             
             episode_reward += reward
             
@@ -257,8 +319,8 @@ def main_training_pipeline():
         
         # Backup weights checkpoint tracking models sequentially
         if (episode + 1) % 50 == 0:
-            torch.save(agent.actor.state_dict(), os.path.join(checkpoint_dir, f"sac_actor_coordsnegj{episode+1:03d}.pth"))
-            torch.save(agent.critic.state_dict(), os.path.join(checkpoint_dir, f"sac_critic_coordsnegj{episode+1:03d}.pth"))
+            torch.save(agent.actor.state_dict(), os.path.join(checkpoint_dir, name+f"sac_actor_{episode+1:03d}.pth"))
+            torch.save(agent.critic.state_dict(), os.path.join(checkpoint_dir, name+f"sac_critic_{episode+1:03d}.pth"))
 
 if __name__ == "__main__":
     main_training_pipeline()

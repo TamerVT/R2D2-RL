@@ -247,7 +247,7 @@ class Environment:
         self.cubexy = ground_truth_xyz[:2]
 
 
-    def getclose_to_cube(self, radius=0.05, gripper_action=-1.0):
+    def getclose_to_cube(self, radius=0.03, gripper_action=-1.0):
         """Finds the optimal pre-grasp pose on a 5cm upper hemisphere around the cube,
         holding the wrist roll axis completely frozen to optimize pure 3D positioning.
         """
@@ -275,7 +275,7 @@ class Environment:
         azimuth_samples = np.linspace(0, 2 * np.pi, 16)
         elevation_samples = np.linspace(0.4, np.pi / 2, 5)
 
-        print("[Approach Optimization] Running 4-DoF search with locked roll axis...")
+        # print("[Approach Optimization] Running 4-DoF search with locked roll axis...")
 
         for theta in azimuth_samples:
             for phi in elevation_samples:
@@ -316,8 +316,8 @@ class Environment:
         if best_joint_angles is None:
             raise RuntimeError("Approach Optimization failed: No valid 4-DoF positions reached the hemisphere.")
 
-        print(f"[Approach Optimization] Target posture verified! Minimal Cost: {min_cost:.4f}")
-        print(f"Executing Configuration: {best_joint_angles}")
+        # print(f"[Approach Optimization] Target posture verified! Minimal Cost: {min_cost:.4f}")
+        # print(f"Executing Configuration: {best_joint_angles}")
         
         # Deploy targets to tracking loop
         self.robot_get(best_joint_angles, gripper_action)
@@ -325,11 +325,11 @@ class Environment:
             self.simulate_scene(best_joint_angles, gripper_action)
             
         final_xyz = self.data.site_xpos[site_id].copy()
-        print(f"[Approach Success] Gripper deployed to position: {final_xyz}")
+        # print(f"[Approach Success] Gripper deployed to position: {final_xyz}")
         
         return final_xyz
         
-    def robot_get(self, target_joint_angles, gripper_action):
+    def robot_get(self, target_joint_angles, gripper_action, num_steps = None):
         """Directly commands the actuators to the target positions, letting the 
 
         internal position-servos handle the physical transition smoothly.
@@ -337,16 +337,21 @@ class Environment:
         # 1. Cast target coordinates to the correct type
         target_joints = np.asarray(target_joint_angles, dtype=np.float32)
         
-        current_physical_joints = self.data.qpos[:5].copy()
-        joint_error = np.abs(target_joints - current_physical_joints)
+        current_physical_joints = self.data.qpos[42:47].copy()
+        joint_error = np.max(np.abs(target_joints - current_physical_joints))
+        joint_error += abs(gripper_action - self.data.qpos[47])
         max_steps = 20
         step = 0
-        start = 42
-        end = start + 5
-        while np.max(joint_error) > 0.01 and step < max_steps:
+        force_full = False
+        if num_steps is not None:
+            max_steps = num_steps
+            force_full = True
+        while (force_full or (joint_error > 0.01)) and step < max_steps:
             self.simulate_scene(target_joints, gripper_action)
-            joint_error = np.abs(target_joints - self.data.qpos[42:47])
-            step+=1    
+            joint_error = np.max(np.abs(target_joints - self.data.qpos[42:47]))
+            joint_error += np.abs(gripper_action - self.data.qpos[47])
+            step+=1
+        return step
         
     def set_reset_state(self):
         # sets the reset state
@@ -369,6 +374,109 @@ class Environment:
         if self.viewer is not None:
             self.viewer.sync()
         return self._get_obs()
+    
+    def robot_set(self, target_joint_angles, gripper_action):
+        """Instantly teleports the robot's arm joints and jaw to target positions 
+        without running physical simulation steps, resetting actuators to prevent snapping.
+        """
+        try:
+            jaw_qpos_adr = self.model.joint("robot6").qposadr[0]
+            start = jaw_qpos_adr - 5
+        except Exception:
+            start = 42
+            jaw_qpos_adr = 47
+            
+        # 1. Force state memory coordinates instantly
+        self.data.qpos[start : start + 5] = target_joint_angles
+        self.data.qpos[jaw_qpos_adr] = gripper_action
+        
+        # 2. CRITICAL: Sync actuator targets to match the new position.
+        # This prevents the motors from snapping backward on the first step.
+        self.data.ctrl[:5] = target_joint_angles
+        self.data.ctrl[5] = gripper_action
+        
+        # 3. Flush coordinates through forward kinematics tree
+        mujoco.mj_forward(self.model, self.data)
+        
+        if self.viewer is not None:
+            self.viewer.sync()
+
+    def robot_set_close_to_cube(self, radius=0.03, gripper_action=1.74533):
+        """Finds the optimal pre-grasp pose on an upper hemisphere around the cube 
+        using a pure kinematic search, then teleports the robot there instantly.
+        """
+        if self.cubexy is None:
+            raise ValueError("Cannot approach cube; self.cubexy is None. Run find_xy first.")
+
+        cube_center = np.array([self.cubexy[0], self.cubexy[1], 0.01], dtype=np.float32)
+        
+        gripper_site_name = "robotgripper" 
+        site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, gripper_site_name)
+
+        best_joint_angles = None
+        min_cost = float('inf')
+        
+        try:
+            jaw_qpos_adr = self.model.joint("robot6").qposadr[0]
+            start = jaw_qpos_adr - 5
+        except Exception:
+            start = 42
+        
+        original_qpos = self.data.qpos.copy()
+        current_joints = original_qpos[start : start + 5].copy()
+
+        # Define grid search angles across the upper hemisphere dome
+        azimuth_samples = np.linspace(0, 2 * np.pi, 16)
+        elevation_samples = np.linspace(0.4, np.pi / 2, 5)
+
+        # print("[Approach Optimization] Running kinematic search for instant placement...")
+
+        for theta in azimuth_samples:
+            for phi in elevation_samples:
+                dx = radius * np.cos(theta) * np.sin(phi)
+                dy = radius * np.sin(theta) * np.sin(phi)
+                dz = radius * np.cos(phi)
+                candidate_pos = cube_center + np.array([dx, dy, dz], dtype=np.float32)
+                
+                try:
+                    self.data.qpos[:] = original_qpos
+                    mujoco.mj_forward(self.model, self.data)
+
+                    # Solve positioning using only the legal 4-DoF chain
+                    candidate_joints, spatial_error = self.ik_solver_4dof_locked_roll(
+                        candidate_pos, 
+                        site_name=gripper_site_name
+                    )
+
+                    if spatial_error > 0.015:
+                        continue
+
+                    # Selection Cost: Prioritize minimal joint travel from current posture
+                    joint_delta = np.sum(np.abs(candidate_joints - current_joints))
+                    total_cost = (spatial_error * 100.0) + joint_delta
+                    
+                    if total_cost < min_cost:
+                        min_cost = total_cost
+                        best_joint_angles = candidate_joints.copy()
+                        
+                except (np.linalg.LinAlgError, ValueError):
+                    continue
+
+        self.data.qpos[:] = original_qpos
+        mujoco.mj_forward(self.model, self.data)
+
+        if best_joint_angles is None:
+            raise RuntimeError("Approach Optimization failed: No valid positions found.")
+
+        # print(f"[Approach Optimization] Target posture verified! Minimal Cost: {min_cost:.4f}")
+        
+        # Teleport instantly via our new method instead of running simulation steps
+        self.robot_set(best_joint_angles, gripper_action)
+            
+        final_xyz = self.data.site_xpos[site_id].copy()
+        # print(f"[Approach Success] Gripper instantly set to position: {final_xyz}")
+        
+        return final_xyz
     
     
     def ik_solver_4dof_locked_roll(self, target_xyz, site_name="robotgripper", max_iter=60, tol=0.002):
@@ -563,20 +671,27 @@ class Environment:
         corrected_lab = cv2.merge((l_corrected, a, b))
         return cv2.cvtColor(corrected_lab, cv2.COLOR_LAB2BGR)
         
-    def Cam_preprocessing(self) -> np.ndarray:
-        """Processes the live camera stream into an abstract, normalized 
-        tensor ready for a neural network.
+    def Cam_preprocessed(self) -> np.ndarray:
+        """Processes the live camera stream into an edge-emphasized grayscale uint8 
+        matrix that retains partial structural remnants of the original scene.
         """
-        # 1. Get the color-stabilized BGR frame directly from our internal method
-        stabilized_bgr = self.Cam_color_correction()
-        # Convert standard color to single-channel black-and-white grayscale
+        # 1. Fetch color-stabilized BGR frame and convert to single-channel grayscale
+        stabilized_bgr = self.Cam_color_corrected()
         gray_frame = cv2.cvtColor(stabilized_bgr, cv2.COLOR_BGR2GRAY)
         
         # 2. Downsample resolution to a standard compact square size for performance
         resized = cv2.resize(gray_frame, (128, 128), interpolation=cv2.INTER_AREA)
         
-        # 3. Standardize integer intensities to float ranges [0.0, 1.0]
-        normalized = resized.astype(np.float32) / 255.0
+        # 3. Compute structural outlines using Canny edge detection
+        # Thresholds 50 and 150 isolate prominent boundaries cleanly
+        edges = cv2.Canny(resized, 50, 150)
+        
+        # 4. Blend outlines back over the base image
+        # alpha=0.7 keeps the "remains", beta=0.3 highlights the edges
+        blended_base = cv2.addWeighted(resized, 0.7, edges, 0.3, 0)
+        
+        # 5. Standardize integer intensities to float ranges [0.0, 1.0] for noise loops
+        normalized = blended_base.astype(np.float32) / 255.0
         rng = np.random.default_rng()
             
         # A. Add Gaussian (grainy) noise
@@ -586,8 +701,7 @@ class Environment:
         
         # B. Add Salt and Pepper (black & white bool) noise
         if self.salt_pepper_prob > 0:
-            # Create a matrix of random floats between 0 and 1
-            noise_mask = rng.random(normalized.shape[:2])
+            noise_mask = rng.random(normalized.shape)
             
             # Wherever the value is less than half the probability, force pixel to Black (0.0)
             normalized[noise_mask < (self.salt_pepper_prob / 2.0)] = 0.0
@@ -595,9 +709,9 @@ class Environment:
             # Wherever the value is between half and full probability, force pixel to White (1.0)
             normalized[(noise_mask >= (self.salt_pepper_prob / 2.0)) & (noise_mask < self.salt_pepper_prob)] = 1.0
 
-        # 5. Transpose from standard image layout (H, W, C) to network tensor layout (C, H, W)
-        tensor_ordered = np.transpose(normalized, (2, 0, 1))
-        return tensor_ordered
+        # 6. Re-scale back to a native uint8 format [0, 255] as requested
+        final_uint8_image = (normalized * 255.0).astype(np.uint8)
+        return final_uint8_image
         
     
 if __name__ == "__main__":
@@ -609,10 +723,6 @@ if __name__ == "__main__":
     y_axis_world = eef_xmat[:, 1]  # Local Y projected into world coordinates
     z_axis_world = eef_xmat[:, 2]  # Local Z projected into world coordinates
     
-    print(f"--- Gripper Axis Directions in World Frame ---")
-    print(f"X-Axis Vector: {x_axis_world}")
-    print(f"Y-Axis Vector: {y_axis_world}")
-    print(f"Z-Axis Vector: {z_axis_world}")
     input("Press enter to stop")
 
     

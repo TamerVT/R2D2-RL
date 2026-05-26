@@ -32,14 +32,13 @@ def test_gripper_offsets():
     
     # 3. Reset and stage the robot near a cube to get a valid baseline posture
     env.reset_scene(randomize=["lights", "cubes"])
-    env.find_xy("blue")
+    selected_color = "blue"
+    env.find_xy(selected_color)
+    cube_body_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, selected_color + "_cube_body")
+    true_cube_pos = env.data.xpos[cube_body_id].copy()
     
-    print("[Test] Moving gripper to initial staging hemisphere...")
-    env.getclose_to_cube(radius=0.06, gripper_action=1.0) # Jaws open
-    
-    # Let physics settle for a moment
-    for _ in range(30):
-        env.simulate_scene(env.data.qpos[42:47], 1.0)
+    print("[Test] Teleporting gripper to initial staging position...")
+    env.robot_set_close_to_cube(radius=0.08, gripper_action=1.0) # Jaws open
 
     # 4. Capture baseline configuration at staging point
     baseline_xyz = env.data.site_xpos[site_id].copy()
@@ -48,64 +47,66 @@ def test_gripper_offsets():
     # Convert baseline matrix to MuJoCo quaternion [w, x, y, z] for the IK solver
     baseline_quat_mj = np.zeros(4)
     mujoco.mju_mat2Quat(baseline_quat_mj, baseline_xmat.flatten())
-    # Reorder to [x, y, z, w] for standard SciPy tracking references if needed
     
-    # 5. Define local direction vectors from the rotation matrix columns
-    local_axes = {
-        "+X (Jaw Line Right)":  baseline_xmat[:, 0],
-        "-X (Jaw Line Left) ": -baseline_xmat[:, 0],
-        "+Y (Planar Axis Forward)":  baseline_xmat[:, 1],
-        "-Y (Planar Axis Backward)": -baseline_xmat[:, 1],
-        "+Z (Up Shaft/Towards Joint)":  baseline_xmat[:, 2],
-        "-Z (Down Shaft/Towards Tip)": -baseline_xmat[:, 2]
-    }
-    
-    offset_magnitude = 0.03 # Test with a clear 3 cm step
-    hold_steps = 40         # Number of simulation steps to hold the position visually
+    # Reorder MuJoCo [w, x, y, z] to SciPy [x, y, z, w] layout convention
+    eef_quat_scipy = np.array([baseline_quat_mj[1], baseline_quat_mj[2], baseline_quat_mj[3], baseline_quat_mj[0]])
 
     print("\n=======================================================")
-    print("STARTING 6-AXIS DIRECTIONAL TEST")
-    print("Watch the passive viewer to confirm movements!")
+    print("RUNNING LINEAR APPROACH TRACE (3-SECOND PAUSES)")
     print("=======================================================\n")
-
-    for axis_name, direction_vector in local_axes.items():
-        print(f"--> Testing direction: {axis_name}")
+    
+    num_trajectory_steps = 10
+    
+    Radius = np.linalg.norm(true_cube_pos - baseline_xyz) + 0.002
+    # Linearly step the physical end-effector directly toward the cube frame
+    for k in range(num_trajectory_steps):
+        alpha = k / (num_trajectory_steps - 1)
         
-        # Calculate target position in world coordinates by applying local offset
-        target_xyz = baseline_xyz + (direction_vector * offset_magnitude)
+        # Compute smooth linear path coordinates for the end-effector site
+        target_xyz = (1.0 - alpha) * baseline_xyz + alpha * true_cube_pos
         
+        # =============================================================================
+        # REPLICATING REWARD FUNCTION LOGIC EXACTLY
+        # =============================================================================
+        rotation_matrix = R.from_quat(eef_quat_scipy).as_matrix()
+        
+        tip_offset_distance = 0.01
+        tip_offset_jaw = 0.0
+        
+        # Compute local reward axes using matrix-vector products
+        y_axis = rotation_matrix @ np.array([0, 1, 0])   # points toward fingertip
+        jaw_axis = rotation_matrix @ np.array([0, 0, 1]) # points inside the jaw
+        
+        # Track component vectors exactly like your reward function
+        fingertip_pos = target_xyz + (y_axis * tip_offset_distance) - (jaw_axis * tip_offset_jaw)
+        distance_to_cube = np.linalg.norm(true_cube_pos - fingertip_pos)
+        shifted_gripper_pos = fingertip_pos  - (jaw_axis * np.sqrt(Radius**2-(Radius-distance_to_cube)**2))
+        
+        # =============================================================================
         # Combine target position and locked baseline quaternion into 7D pose array
-        target_pose = np.concatenate([target_xyz, baseline_quat_mj])
+        target_pose = np.concatenate([shifted_gripper_pos, baseline_quat_mj])
         
         try:
-            # Solve Inverse Kinematics for offset target
+            # Solve Inverse Kinematics for the stable linear coordinate step
             target_joints, residual = env.ik_solver_6dof(target_pose, site_name=site_name)
             
-            if residual["position_error_m"] > 0.01:
-                print(f"    [Warning] Target along {axis_name} is near kinematic limits.")
+            print(f"Step {k+1}/{num_trajectory_steps} | Alpha: {alpha:.2f}")
+            print(f"  -> Physical EE Location:      {target_xyz}")
+            print(f"  -> Computed Fingertip Pos:    {fingertip_pos}")
+            print(f"  -> Shifted Tracking Point:    {shifted_gripper_pos}")
+            print(f"  -> Distance to Cube:          {distance_to_cube:.4f} m\n")
             
-            # Command the arm to the offset position
-            env.robot_get(target_joints, gripper_action=1.0)
+            # Teleport the physical arm configuration instantly
+            env.robot_set(target_joints, gripper_action=1.0)
             
-            # Hold the position on screen so you can inspect it
-            for _ in range(hold_steps):
-                env.simulate_scene(target_joints, gripper_action=1.0)
-                
-            time.sleep(0.5) # Structural pause between directions
+            # Pure wait state for visual validation in your viewer layout
+            time.sleep(3.0)
             
         except (np.linalg.LinAlgError, ValueError) as e:
-            print(f"    [Failed] Kinematic solver error on axis {axis_name}: {e}")
-            
-        # Snap back to baseline staging coordinates before evaluating next direction
-        print(f"    Returning to baseline tracking posture...")
-        baseline_pose = np.concatenate([baseline_xyz, baseline_quat_mj])
-        baseline_joints, _ = env.ik_solver_6dof(baseline_pose, site_name=site_name)
-        env.robot_get(baseline_joints, gripper_action=1.0)
-        for _ in range(20):
-            env.simulate_scene(baseline_joints, gripper_action=1.0)
-
+            print(f"    [Failed] Kinematic solver error at step {k+1}: {e}")
+    time.sleep(10)
     print("\n=======================================================")
-    print("TEST SUITE COMPLETE")
+    print("APPROACH TRACE COMPLETE")
     print("=======================================================")
 
 if __name__ == "__main__":
