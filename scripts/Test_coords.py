@@ -38,7 +38,7 @@ def test_gripper_offsets():
     true_cube_pos = env.data.xpos[cube_body_id].copy()
     
     print("[Test] Teleporting gripper to initial staging position...")
-    env.robot_set_close_to_cube(radius=0.08, gripper_action=1.0) # Jaws open
+    env.getclose_to_cube(radius=0.08, gripper_action=1.0) # Jaws open
 
     # 4. Capture baseline configuration at staging point
     baseline_xyz = env.data.site_xpos[site_id].copy()

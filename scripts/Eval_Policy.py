@@ -123,7 +123,7 @@ def run_policy_evaluation(checkpoint_path, num_tests=20, max_steps=120):
         env.reset_scene(randomize=["lights", "cubes"])
         
         # 2. Return arm to your designated scan posture with jaws open
-        env.robot_get(env.after_scan, 1.0)
+        env.robot_set(env.after_scan, 1.0)
         
         # 3. Sample a color option from your compiled workspace array
         selected_color = np.random.choice(env.colors)
@@ -136,7 +136,7 @@ def run_policy_evaluation(checkpoint_path, num_tests=20, max_steps=120):
         # 5. Snap your 4-DoF tracking framework to the 15cm staging envelope
         print(f"\n--- Test Setup {test_idx+1}/{num_tests} | Target Color: {selected_color.upper()} ---")
         try:
-            env.getclose_to_cube(radius=0.05)
+            env.setclose_to_cube(radius=0.03)
         except RuntimeError as e:
             print(f"[IK Warning] Staging setup failed to find valid path: {e}. Skipping run.")
             continue
@@ -167,8 +167,7 @@ def run_policy_evaluation(checkpoint_path, num_tests=20, max_steps=120):
             
             try:
                 target_joints, residual = env.ik_solver_6dof(target_pose, site_name=site_name)
-                env.robot_get(target_joints, gripper_action)
-                env.simulate_scene(target_joints, gripper_action)
+                env.simulate_scene(target_joints, gripper_action, num_cycles = 5)
             except (np.linalg.LinAlgError, ValueError):
                 continue
             
@@ -202,5 +201,5 @@ def run_policy_evaluation(checkpoint_path, num_tests=20, max_steps=120):
 
 if __name__ == "__main__":
     # Point this to the actor checkpoint file you wish to stress-test
-    CHECKPOINT = "./checkpoints/Figgdichsac_actor_1000.pth"
+    CHECKPOINT = "./checkpoints/smallerbatch_sac_actor_300.pth"
     run_policy_evaluation(checkpoint_path=CHECKPOINT, num_tests=10)

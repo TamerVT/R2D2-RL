@@ -12,7 +12,10 @@ import cv2
 class SpatialControlDataset(Dataset):
     """
     Loads edge-mapped images and combines them with noisy absolute XY coordinate priors
-    to serve as inputs, mapping them to local End-Effector relative XYZ+QUAT labels.
+    to serve as inputs, mapping them to local End-Effector relative trajectory labels.
+
+    The model now predicts a sequence of 10 delta states, each with 7 values:
+    [dx, dy, dz, droll, dpitch, dyaw, dgripper].
     """
     def __init__(self, dataset_path, transform=None):
         self.data_dir = os.path.dirname(dataset_path)
@@ -39,7 +42,14 @@ class SpatialControlDataset(Dataset):
         
         # Inputs & Labels
         spatial_prior = record["input_noisy_xy"].astype(np.float32)  # Shape: (2,)
-        relative_target = record["label_relative_xyzw"].astype(np.float32) # Shape: (7,) [x, y, z, qx, qy, qz, qw]
+        relative_target = None
+        if "label_relative_waypoints" in record:
+            relative_target = np.asarray(record["label_relative_waypoints"], dtype=np.float32)
+        else:
+            relative_target = record["label_relative_xyzw"].astype(np.float32)
+
+        if relative_target.ndim == 2:
+            relative_target = relative_target.reshape(-1)
         
         # Convert to PyTorch Tensors
         image_tensor = torch.from_numpy(image)
@@ -56,9 +66,12 @@ class VisualSpatialHead(nn.Module):
     """
     A Multi-Modal architecture that processes structural edge topologies via a 
     CNN backbone, infuses an absolute workspace spatial prior, and regresses 
-    relative transformations (3D translation + 4D quaternion orientation).
+    a sequence of relative delta states.
+
+    The model now predicts a trajectory of 10 waypoints, each represented by
+    a 7D delta vector: [dx, dy, dz, droll, dpitch, dyaw, dgripper].
     """
-    def __init__(self, spatial_prior_dim=2, output_dim=7):
+    def __init__(self, spatial_prior_dim=2, output_dim=70):
         super(VisualSpatialHead, self).__init__()
         
         # Convolutional Feature Extractor (Input: 1 x 320 x 320)
@@ -98,7 +111,7 @@ class VisualSpatialHead(nn.Module):
             nn.Linear(512, 256),
             nn.ReLU(),
             
-            nn.Linear(256, output_dim) # Outputs raw continuous values: [X, Y, Z, qx, qy, qz, qw]
+            nn.Linear(256, output_dim) # Outputs raw continuous values for 10 delta waypoints: 70 dims = 10 * [dx, dy, dz, droll, dpitch, dyaw, dgripper]
         )
 
     def forward(self, image, spatial_prior):

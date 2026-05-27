@@ -16,7 +16,7 @@ PROJECT_ROOT = SCRIPT_DIR.parent
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
-from env.UTIL_env import randomize_lights_method
+from env.UTIL_env import randomize_lights_method, ik_solver_6dof_method
 from env.UTIL_cube import randomize_cube_positions_method
 from env.calibrate_colors import detect_all
 from env.UTIL_vision import findxy_backend
@@ -96,25 +96,27 @@ class Environment:
     def randomize_cube_pos(self):
         randomize_cube_positions_method(self)
         
-    def update_scene(self):
-        ...
-    
-    def simulate_scene(self, joint_action, gripper_action):
+    def simulate_scene(self, joint_action, gripper_action, num_cycles = None):
         # advances sim 0.04s
         self.data.ctrl[:5] = joint_action
         self.data.ctrl[5] = gripper_action
         # 2. Run the high-speed physics loop directly via the MuJoCo C engine
-        for _ in range(self.substeps):
-            mujoco.mj_step(self.model, self.data)
-            
-            # If an onscreen passive viewer handle is active, sync it frame-by-frame
-            if self.viewer is not None:
-                self.viewer.sync()
+        if num_cycles is not None:
+            numc = num_cycles
+        else:
+            numc = 1
+        for _ in range(numc):
+            for _ in range(self.substeps):
+                mujoco.mj_step(self.model, self.data)
                 
-            # If recording, hook up offscreen video capture pipeline here
-            if self.recording:
-                # self._video_frames.append(self.render_camera("robotwrist"))
-                pass
+                # If an onscreen passive viewer handle is active, sync it frame-by-frame
+                if self.viewer is not None:
+                    self.viewer.sync()
+                    
+                # If recording, hook up offscreen video capture pipeline here
+                if self.recording:
+                    # self._video_frames.append(self.render_camera("robotwrist"))
+                    pass
                 
         # 3. Return the clean observation dict at the 25 Hz policy mark
         return # self._get_obs()
@@ -358,22 +360,39 @@ class Environment:
         mujoco.mj_forward(self.model, self.data)
         self.reset_model_snapshot = copy.deepcopy(self.model)
         self.reset_data_snapshot = copy.deepcopy(self.data)
-        
-    def reset_state(self):
-        # resets to exact same state
-        if self.reset_data_snapshot is None:
-            raise RuntimeError("Cannot reset; no baseline snapshot has been set via set_reset_state().")
-            
-        # Overwrite the live C memory blocks with our frozen snapshot tokens
-        self.model = copy.deepcopy(self.reset_model_snapshot)
-        self.data = copy.deepcopy(self.reset_data_snapshot)
-        
-        # Force a full lubrication pass through the kinematics pipeline
+
+    def get_snapshot(self):
+        """Captures the current physics state as a lightweight snapshot dict.
+        Use with reset_state(snapshot) to restore the environment to this exact state.
+        """
+        return {
+            'qpos': self.data.qpos.copy(),
+            'qvel': self.data.qvel.copy(),
+            'ctrl': self.data.ctrl.copy(),
+            'time': self.data.time,
+        }
+
+    def reset_state(self, snapshot=None):
+        """Restores the physics state from a snapshot.
+
+        If snapshot is None, restores from the stored baseline (set via set_reset_state).
+        If snapshot is a dict (from get_snapshot), restores qpos/qvel/ctrl/time.
+        """
+        if snapshot is None:
+            if self.reset_data_snapshot is None:
+                raise RuntimeError("Cannot reset; no baseline snapshot has been set via set_reset_state().")
+            self.model = copy.deepcopy(self.reset_model_snapshot)
+            self.data = copy.deepcopy(self.reset_data_snapshot)
+        else:
+            self.data.qpos[:] = snapshot['qpos']
+            self.data.qvel[:] = snapshot['qvel']
+            self.data.ctrl[:] = snapshot['ctrl']
+            self.data.time = snapshot['time']
+
         mujoco.mj_forward(self.model, self.data)
-        
+
         if self.viewer is not None:
             self.viewer.sync()
-        return self._get_obs()
     
     def robot_set(self, target_joint_angles, gripper_action):
         """Instantly teleports the robot's arm joints and jaw to target positions 
@@ -401,7 +420,7 @@ class Environment:
         if self.viewer is not None:
             self.viewer.sync()
 
-    def robot_set_close_to_cube(self, radius=0.03, gripper_action=1.74533):
+    def setclose_to_cube(self, radius=0.03, gripper_action=1.74533):
         """Finds the optimal pre-grasp pose on an upper hemisphere around the cube 
         using a pure kinematic search, then teleports the robot there instantly.
         """
@@ -550,94 +569,15 @@ class Environment:
         return current_q, spatial_error
     
     def ik_solver_6dof(self, target_pose, site_name="robotgripper", max_iter=60, tol=0.005):
-        """Iterative 6-DoF Inverse Kinematics with Box-Constrained Joint Limits.
-        Clamps joint angles inside the iteration loop to prevent limits violation.
-        """
-        site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, site_name)
-        
-        target_xyz = target_pose[:3]
-        global_target_quat = target_pose[3:] 
-        
-        try:
-            jaw_dof_adr = self.model.joint("robot6").dofadr[0]
-            dof_start = jaw_dof_adr - 5
-            jaw_qpos_adr = self.model.joint("robot6").qposadr[0]
-            start = jaw_qpos_adr - 5
-        except Exception:
-            dof_start = getattr(self, 'arm_dof_start', 36)
-            start = getattr(self, 'arm_qpos_start', 42)
-            
-        original_qpos = self.data.qpos.copy()
-        current_q = original_qpos[start : start + 5].copy()
-        
-        # Fetch the true physical limits defined in your MuJoCo XML for joints robot1-robot5
-        # This prevents hardcoding 3.14 if your joints have tighter restrictions (like robot2/robot3)
-        joint_ranges = np.zeros((5, 2))
-        for i in range(5):
-            jnt_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, f"robot{i+1}")
-            joint_ranges[i] = self.model.jnt_range[jnt_id]
-        
-        pos_weight = 20.0 
-        rot_weight = 0.000001  
-        damping = 0.05
-        
-        for step in range(max_iter):
-            self.data.qpos[start : start + 5] = current_q
-            mujoco.mj_fwdPosition(self.model, self.data)
-            
-            current_xyz = self.data.site_xpos[site_id].copy()
-            current_quat = np.zeros(4)
-            site_xmat = self.data.site_xmat[site_id].reshape(3, 3)
-            mujoco.mju_mat2Quat(current_quat, site_xmat.flatten())
-            
-            pos_error = target_xyz - current_xyz
-            rot_error = np.zeros(3)
-            mujoco.mju_subQuat(rot_error, global_target_quat, current_quat)
-            
-            if np.linalg.norm(pos_error) < tol:
-                break
-                
-            weighted_deltas = np.concatenate([pos_error * pos_weight, rot_error * rot_weight])
-            
-            jac_translate = np.zeros((3, self.model.nv))
-            jac_rotate    = np.zeros((3, self.model.nv))
-            mujoco.mj_jacSite(self.model, self.data, jac_translate, jac_rotate, site_id)
-            
-            J_pos = jac_translate[:, dof_start : dof_start + 5] * pos_weight
-            J_rot = jac_rotate[:, dof_start : dof_start + 5] * rot_weight
-            J_weighted = np.vstack((J_pos, J_rot))
-            
-            J_pseudo_inverse = np.linalg.inv(J_weighted.T @ J_weighted + damping * np.eye(5)) @ J_weighted.T
-            delta_q = J_pseudo_inverse @ weighted_deltas
-            
-            # Update the joint positions
-            current_q += delta_q
-            
-            # CRITICAL FIX: Clamp joints immediately to their physical XML limits.
-            # This cuts off wind-up and forces the solver to adapt to legal angles.
-            current_q = np.clip(current_q, joint_ranges[:, 0], joint_ranges[:, 1])
-
-        # Final evaluation pass
-        self.data.qpos[start : start + 5] = current_q
-        mujoco.mj_fwdPosition(self.model, self.data)
-        
-        final_xyz = self.data.site_xpos[site_id].copy()
-        final_xmat = self.data.site_xmat[site_id].reshape(3, 3)
-        final_quat = np.zeros(4)
-        mujoco.mju_mat2Quat(final_quat, final_xmat.flatten())
-        
-        residual_pos_vector = target_xyz - final_xyz
-        residual_rot_vector = np.zeros(3)
-        mujoco.mju_subQuat(residual_rot_vector, global_target_quat, final_quat)
-        
-        residual = {
-            "position_error_m": float(np.linalg.norm(residual_pos_vector)),
-            "rotation_error_rad": float(np.linalg.norm(residual_rot_vector))
-        }
-
-        self.data.qpos[:] = original_qpos
-        mujoco.mj_forward(self.model, self.data)
-        
+        current_q, residual = ik_solver_6dof_method(
+            self,
+            target_pose,
+            target_vel=None,
+            site_name="robotgripper",
+            max_iter=60,
+            tol=0.005,
+            control_dt=0.02,
+        )
         return current_q, residual
         
     def record_video(self):
@@ -713,7 +653,171 @@ class Environment:
         final_uint8_image = (normalized * 255.0).astype(np.uint8)
         return final_uint8_image
         
-    
+
+class NodeAlignedTrajectory:
+    """A double-buffered trajectory generator that synchronizes asynchronous 
+    neural network updates exactly at spline node boundaries.
+    """
+    def __init__(self, trajectory_steps=10, segment_duration=0.2, state_dim=7):
+        self.trajectory_steps = int(trajectory_steps)
+        self.state_dim = int(state_dim)
+        self.segment_duration = float(segment_duration)
+        
+        # Memory Buffers
+        self.current_waypoints = np.zeros((0, self.state_dim), dtype=np.float32)
+        self.pending_waypoints = None
+        self.pending_snapshot_index = None
+        
+        # Spline Storage (The Placeholder Memory)
+        self.active_coeffs = None
+        self.transition_coeffs = None
+        
+        # State Tracking
+        self.active_index = 0
+        self.time_since_segment_start = 0.0
+        self.is_in_transition = False
+        self.current_state = np.zeros(self.state_dim, dtype=np.float32)
+
+    def reset(self, initial_state):
+        """Initializes the trajectory tracking layout."""
+        self.current_state = np.asarray(initial_state, dtype=np.float32).copy()
+        self.current_waypoints = np.tile(self.current_state, (self.trajectory_steps, 1))
+        self.pending_waypoints = None
+        self.pending_snapshot_index = None
+        self.active_coeffs = None
+        self.transition_coeffs = None
+        self.active_index = 0
+        self.time_since_segment_start = 0.0
+        self.is_in_transition = False
+        self._fit_next_regular_segment()
+
+    def get_snapshot_context(self):
+        """Called right before triggering inference. Captures the exact node 
+        index and coordinate boundary for the network's reference frame.
+        """
+        # If we are mid-segment, the 'next possible node' is active_index + 1
+        if self.time_since_segment_start > 0.0 and self.active_index < len(self.current_waypoints) - 1:
+            snap_idx = self.active_index + 1
+        else:
+            snap_idx = self.active_index
+
+        snap_state = self.current_waypoints[snap_idx].copy()
+        return snap_idx, snap_state
+
+    def schedule_update(self, waypoint_deltas, snapshot_index):
+        """Receives new predictions from the network thread/process.
+        Decodes them safely and schedules them for the next node boundary sync.
+        """
+        waypoint_deltas = np.asarray(waypoint_deltas, dtype=np.float32).reshape(-1, self.state_dim)
+        
+        # Decode deltas relative to the exact historical snapshot node state
+        base_state = self.current_waypoints[snapshot_index]
+        cumulative = np.cumsum(waypoint_deltas, axis=0)
+        
+        # Lock memory access by storing in the pending buffer
+        self.pending_waypoints = base_state + cumulative
+        self.pending_snapshot_index = snapshot_index
+
+    def _fit_spline_coefficients(self, start, end):
+        """Computes standard boundary cubic Hermite coefficients over absolute segment duration."""
+        Tau = max(self.segment_duration, 1e-6)
+        delta = end - start
+        
+        coeffs = np.zeros((4, self.state_dim), dtype=np.float32)
+        coeffs[0] = start
+        coeffs[1] = np.zeros(self.state_dim, dtype=np.float32) # Target zero boundary velocity
+        coeffs[2] = 3.0 * delta / (Tau ** 2)
+        coeffs[3] = -2.0 * delta / (Tau ** 3)
+        return coeffs
+
+    def _fit_transition_coefficients(self, start, end):
+        """Computes linear transition coefficients for the 0.2s bridge interval."""
+        delta = end - start
+        coeffs = np.zeros((2, self.state_dim), dtype=np.float32)
+        coeffs[0] = start
+        coeffs[1] = delta
+        return coeffs
+
+    def _fit_next_regular_segment(self):
+        if self.active_index >= len(self.current_waypoints):
+            self.active_coeffs = None
+            return
+            
+        start = self.current_state.copy()
+        end = self.current_waypoints[self.active_index]
+        self.active_coeffs = self._fit_spline_coefficients(start, end)
+
+    def step(self, dt):
+        """Advances the high-frequency clock (0.04s loop). Synchronizes and 
+        swaps buffers seamlessly at segment completions.
+        """
+        self.time_counter_advance = dt
+        self.time_since_segment_start += dt
+        Tau = self.segment_duration
+
+        # --- NODE BOUNDARY ENCOUNTERED ---
+        if self.time_since_segment_start >= Tau:
+            self.time_since_segment_start -= Tau
+            
+            # If we were running a transition segment, it is now complete
+            if self.is_in_transition:
+                self.is_in_transition = False
+                self.transition_coeffs = None
+
+            # Check if the network has delivered a new trajectory buffer swap request
+            if self.pending_waypoints is not None:
+                # Calculate how many segments have advanced since the snapshot.
+                segments_elapsed = max(0, self.active_index - self.pending_snapshot_index)
+                target_new_index = min(segments_elapsed, len(self.pending_waypoints) - 1)
+                
+                if target_new_index < len(self.pending_waypoints):
+                    # 1. Capture the final state of the old finishing segment
+                    old_segment_end = self.current_waypoints[self.active_index].copy()
+                    
+                    # 2. Target the corresponding node on the new trajectory
+                    new_target_node = self.pending_waypoints[target_new_index].copy()
+                    
+                    # 3. Generate the linear transition bridge over the 0.2s interval
+                    self.transition_coeffs = self._fit_transition_coefficients(old_segment_end, new_target_node)
+                    self.is_in_transition = True
+                    
+                    # 4. Swap the current buffer memory completely over to the new plan
+                    self.current_waypoints = self.pending_waypoints
+                    self.active_index = target_new_index
+                
+                # Flush pending flags
+                self.pending_waypoints = None
+                self.pending_snapshot_index = None
+            else:
+                # Normal operation: Advance to the next sequential node
+                self.active_index = min(self.active_index + 1, len(self.current_waypoints) - 1)
+
+            # Re-fit our tracking equations for the newly entered segment window
+            self._fit_next_regular_segment()
+
+        # --- EVALUATE ACTIVE SPLINE AT CURRENT TIME INTERCEPT ---
+        t = self.time_since_segment_start
+        
+        if self.is_in_transition and self.transition_coeffs is not None:
+            # Follow the linear transition bridge curve
+            alpha = np.clip(t / max(Tau, 1e-6), 0.0, 1.0)
+            self.current_state = self.transition_coeffs[0] + self.transition_coeffs[1] * alpha
+        elif self.active_coeffs is not None:
+            # Follow the active standard trajectory curve
+            self.current_state = (
+                self.active_coeffs[0] + 
+                self.active_coeffs[1] * t + 
+                self.active_coeffs[2] * (t ** 2) + 
+                self.active_coeffs[3] * (t ** 3)
+            )
+        else:
+            # Fallback safety hold
+            if len(self.current_waypoints) > 0:
+                self.current_state = self.current_waypoints[-1].copy()
+
+        return self.current_state.copy()
+
+
 if __name__ == "__main__":
     env = Environment(render_scene=True, render_roboteye=False)
     site_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_SITE, "robotgripper")

@@ -107,3 +107,178 @@ def randomize_lights_method(self, n_lights: int = 3):
     # Synchronize tracking matrices before any rendering pipeline reads
     mujoco.mj_forward(m, d)
     
+
+def ik_solver_6dof_method(
+    self,
+    target_pose,
+    target_vel=None,
+    site_name="robotgripper",
+    max_iter=60,
+    tol=0.005,
+    control_dt=0.02,
+    velocity_weight=1.0,
+):
+    """
+    Iterative 5-DoF IK with velocity-aware lookahead for the SO-101 robot arm.
+    Handles 6-DoF targets via a Damped Least Squares compromise.
+
+    target_pose:
+        [x, y, z, qx, qy, qz, qw]
+    target_vel:
+        Optional trajectory derivative: [vx, vy, vz, qx_dot, qy_dot, qz_dot, qw_dot]
+    """
+    site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, site_name)
+    target_pose = np.asarray(target_pose, dtype=float)
+
+    target_xyz = target_pose[:3].copy()
+    target_quat = target_pose[3:7].copy()
+
+    # Normalize target quaternion
+    quat_norm = np.linalg.norm(target_quat)
+    if quat_norm > 1e-8:
+        target_quat /= quat_norm
+
+    # ------------------------------------------------------------------
+    # 1. Velocity-Aware Lookahead Calculations
+    # ------------------------------------------------------------------
+    if target_vel is not None:
+        target_vel = np.asarray(target_vel, dtype=float)
+        target_xyz_dot = target_vel[:3]
+        target_quat_dot = target_vel[3:7]
+
+        lookahead_xyz = target_xyz + velocity_weight * target_xyz_dot * control_dt
+        lookahead_quat = target_quat + velocity_weight * target_quat_dot * control_dt
+
+        lookahead_quat_norm = np.linalg.norm(lookahead_quat)
+        if lookahead_quat_norm > 1e-8:
+            lookahead_quat /= lookahead_quat_norm
+        else:
+            lookahead_quat = target_quat.copy()
+    else:
+        lookahead_xyz = target_xyz.copy()
+        lookahead_quat = target_quat.copy()
+
+    # ------------------------------------------------------------------
+    # 2. CRITICAL FIX: Convert [qx, qy, qz, qw] to MuJoCo [qw, qx, qy, qz]
+    # ------------------------------------------------------------------
+    target_quat_mj = np.array([target_quat[3], target_quat[0], target_quat[1], target_quat[2]])
+    lookahead_quat_mj = np.array([lookahead_quat[3], lookahead_quat[0], lookahead_quat[1], lookahead_quat[2]])
+
+    # ------------------------------------------------------------------
+    # 3. Setup Joint Indexing for 5-DoF (robot1 to robot5)
+    # ------------------------------------------------------------------
+    try:
+        jaw_dof_adr = self.model.joint("robot6").dofadr[0]
+        dof_start = jaw_dof_adr - 5
+        jaw_qpos_adr = self.model.joint("robot6").qposadr[0]
+        start = jaw_qpos_adr - 5
+    except Exception:
+        dof_start = getattr(self, "arm_dof_start", 36)
+        start = getattr(self, "arm_qpos_start", 42)
+
+    original_qpos = self.data.qpos.copy()
+    original_qvel = self.data.qvel.copy()
+    current_q = original_qpos[start : start + 5].copy()
+
+    # Fetch physical XML limits for joints robot1-robot5
+    joint_ranges = np.zeros((5, 2))
+    for i in range(5):
+        jnt_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, f"robot{i + 1}")
+        joint_ranges[i] = self.model.jnt_range[jnt_id]
+
+    # ------------------------------------------------------------------
+    # 4. Balancing Weights
+    # ------------------------------------------------------------------
+    # For a 5-DoF robot, these weights dictate how much you prioritize 
+    # positional accuracy vs orientation alignment.
+    pos_weight = 1.0
+    rot_weight = 0.5   # Activated tracking while keeping position primary
+    damping = 0.05     # Prevents matrix singularities at joint boundaries
+
+    # ------------------------------------------------------------------
+    # 5. Optimization Loop
+    # ------------------------------------------------------------------
+    for step in range(max_iter):
+        self.data.qpos[start : start + 5] = current_q
+        mujoco.mj_fwdPosition(self.model, self.data)
+
+        current_xyz = self.data.site_xpos[site_id].copy()
+        current_quat_mj = np.zeros(4)
+        site_xmat = self.data.site_xmat[site_id].reshape(3, 3)
+        mujoco.mju_mat2Quat(current_quat_mj, site_xmat.flatten())
+
+        # Subtraction errors calculated relative to lookahead tracking targets
+        pos_error = lookahead_xyz - current_xyz
+        rot_error = np.zeros(3)
+        mujoco.mju_subQuat(rot_error, lookahead_quat_mj, current_quat_mj)
+
+        # Monitor convergence to actual coordinates
+        true_pos_error = target_xyz - current_xyz
+        
+        # Note: Because 5-DoF arms rarely reach 0 orientation error, we exit 
+        # when the positional standard tolerance is successfully cleared.
+        if np.linalg.norm(true_pos_error) < tol:
+            break
+
+        # Slicing Jacobians for 5 active arm joints
+        jac_translate = np.zeros((3, self.model.nv))
+        jac_rotate = np.zeros((3, self.model.nv))
+        mujoco.mj_jacSite(self.model, self.data, jac_translate, jac_rotate, site_id)
+
+        J_pos = jac_translate[:, dof_start : dof_start + 5]
+        J_rot = jac_rotate[:, dof_start : dof_start + 5]
+
+        weighted_deltas = np.concatenate([
+            pos_error * pos_weight,
+            rot_error * rot_weight,
+        ])
+
+        J_weighted = np.vstack([
+            J_pos * pos_weight,
+            J_rot * rot_weight,
+        ])
+
+        # Mathematical System Solving via Damped Least Squares
+        lhs = J_weighted.T @ J_weighted + damping * np.eye(5)
+        rhs = J_weighted.T @ weighted_deltas
+
+        try:
+            delta_q = np.linalg.solve(lhs, rhs)
+        except np.linalg.LinAlgError:
+            delta_q = np.linalg.pinv(lhs) @ rhs
+
+        # Scale down step jumps to avoid erratic arm oscillations
+        max_delta = 0.15
+        delta_norm = np.linalg.norm(delta_q)
+        if delta_norm > max_delta:
+            delta_q *= max_delta / (delta_norm + 1e-8)
+
+        current_q += delta_q
+        current_q = np.clip(current_q, joint_ranges[:, 0], joint_ranges[:, 1])
+
+    # ------------------------------------------------------------------
+    # 6. Final Evaluation & Cleanup
+    # ------------------------------------------------------------------
+    self.data.qpos[start : start + 5] = current_q
+    mujoco.mj_fwdPosition(self.model, self.data)
+
+    final_xyz = self.data.site_xpos[site_id].copy()
+    final_xmat = self.data.site_xmat[site_id].reshape(3, 3)
+    final_quat_mj = np.zeros(4)
+    mujoco.mju_mat2Quat(final_quat_mj, final_xmat.flatten())
+
+    residual_pos_vector = target_xyz - final_xyz
+    residual_rot_vector = np.zeros(3)
+    mujoco.mju_subQuat(residual_rot_vector, target_quat_mj, final_quat_mj)
+
+    residual = {
+        "position_error_m": float(np.linalg.norm(residual_pos_vector)),
+        "rotation_error_rad": float(np.linalg.norm(residual_rot_vector)),
+    }
+
+    # Reset simulator back to original operational state
+    self.data.qpos[:] = original_qpos
+    self.data.qvel[:] = original_qvel
+    mujoco.mj_forward(self.model, self.data)
+
+    return current_q, residual

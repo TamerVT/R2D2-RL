@@ -38,7 +38,7 @@ def compute_time_optimized_multiphase_reward(
     rotation_matrix = R.from_quat(current_eef_quat).as_matrix()
     # define offsets
     tip_offset_distance = 0.01
-    tip_offset_jaw = 0.01
+    tip_offset_jaw = 0.03
     # eef_pos is already set to fingertip
     y_axis = rotation_matrix @ np.array([0, 1, 0]) # points toward fingertip (world coords)
     jaw_axis = rotation_matrix @ np.array([0, 0, 1]) # points inside the jaw (world coords)
@@ -46,7 +46,7 @@ def compute_time_optimized_multiphase_reward(
     fingertip_pos = current_eef_pos - (y_axis * tip_offset_distance) + (jaw_axis*tip_offset_jaw)
     
     distance_to_cube = np.linalg.norm(true_cube_pos - fingertip_pos)
-    at_cube_intensity = np.exp(-(distance_to_cube / 0.01)**2)
+    at_cube_intensity = np.exp(-(distance_to_cube / 0.04)**2)
     
     # shift gripper position dynamically such that approaches from wrong side are penalized
     shifted_gripper_pos = fingertip_pos + (jaw_axis * distance_to_cube**3) # moves the shifted position inside the jaw
@@ -67,7 +67,7 @@ def compute_time_optimized_multiphase_reward(
     normal_vec = current_vec - (t_clamped * normed_opt_dir)
     normal_deviation = np.linalg.norm(normal_vec)
     # penalty from leaving optimal approach vector
-    penalty_tunnel = np.clip(-1.5 * (np.exp(20 * normal_deviation) - 1), -5, 0)
+    penalty_tunnel = - normal_deviation
     
     # approach reward
     clamped_track_err = np.clip(tracking_error, 0.0, 0.15)
@@ -99,7 +99,7 @@ def compute_time_optimized_multiphase_reward(
     cube_xy_penalty = -50.0 * xy_drift
     
     if z_delta > 0.003:
-        reward_lift += 10.0 * z_delta
+        reward_lift += 100.0 * z_delta
         euler_angles = np.abs((R.from_quat(cube_initial_quat).inv() * R.from_quat(true_cube_quat)).as_euler('xyz', degrees=True))
         tilt_x = np.min([euler_angles[0] % 90, 90 - (euler_angles[0] % 90)])
         tilt_y = np.min([euler_angles[1] % 90, 90 - (euler_angles[1] % 90)])
@@ -205,7 +205,7 @@ def main_training_pipeline():
         try:
             env.robot_set(env.after_scan, -1)
             env.simulate_scene(env.after_scan, -1)
-            env.robot_set_close_to_cube(radius=0.03, gripper_action=1.74533)
+            env.getclose_to_cube(radius=0.03, gripper_action=1.74533)
             env.simulate_scene(env.data.qpos[jaw_qpos_adr - 5 : jaw_qpos_adr], 1.74533)
         except:
             print('initial cube unreachable')
@@ -254,8 +254,8 @@ def main_training_pipeline():
             
             try:
                 target_joints, residual = env.ik_solver_6dof(target_pose, site_name=site_name)
-                steps = env.robot_get(target_joints, gripper_action, num_steps = 10)
-                env.simulate_scene(target_joints, gripper_action)
+                num_cycles = 5
+                env.simulate_scene(target_joints, gripper_action, num_cycles = num_cycles)
             except (np.linalg.LinAlgError, ValueError):
                 print('cube unreachable')
                 break
@@ -265,7 +265,7 @@ def main_training_pipeline():
             next_state, live_cube_pos, live_cube_quat, next_eef_xyz, next_eef_quat, aligned_cube_quat = get_geometric_state(
                 env, site_id, cube_body_id, jaw_qpos_adr, aligner
             )
-            time_elapsed += steps * 0.04
+            time_elapsed += num_cycles * 0.04
             # Compute time-optimized multi-phase rewards (no orientation matrix needed here anymore!)
             current_jaw_pos = next_state[-1]
             reward = compute_time_optimized_multiphase_reward(

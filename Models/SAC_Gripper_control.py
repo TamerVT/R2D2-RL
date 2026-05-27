@@ -56,16 +56,29 @@ class SymmetricCubeAligner:
 # 2. SAC NEURAL NETWORK ARCHITECTURES (hidden_dim = 256)
 # =============================================================================
 class TwinCritic(nn.Module):
-    def __init__(self, state_dim=7, action_dim=7, hidden_dim=256):
+    def __init__(self, state_dim=7, action_dim=70, hidden_dim=512):
         super().__init__()
+        # Expanded to 3 dense layers with 512 feature widths
         self.q1 = nn.Sequential(
-            nn.Linear(state_dim + action_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+            nn.Linear(state_dim + action_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
             nn.Linear(hidden_dim, 1)
         )
         self.q2 = nn.Sequential(
-            nn.Linear(state_dim + action_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+            nn.Linear(state_dim + action_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
             nn.Linear(hidden_dim, 1)
         )
 
@@ -75,11 +88,18 @@ class TwinCritic(nn.Module):
 
 
 class GaussianActor(nn.Module):
-    def __init__(self, state_dim=7, action_dim=7, hidden_dim=256):
+    def __init__(self, state_dim=7, action_dim=70, hidden_dim=512):
         super().__init__()
+        # LayerNorm helps prevent activation saturation across high-dim heads
         self.net = nn.Sequential(
-            nn.Linear(state_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU()
+            nn.Linear(state_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU()
         )
         self.mu = nn.Linear(hidden_dim, action_dim)
         self.log_std = nn.Linear(hidden_dim, action_dim)
@@ -87,7 +107,8 @@ class GaussianActor(nn.Module):
     def forward(self, state):
         x = self.net(state)
         mu = self.mu(x)
-        log_std = torch.clamp(self.log_std(x), min=-20, max=2)
+        # Clamping log_std tightly ensures numerical stability across all 70 values
+        log_std = torch.clamp(self.log_std(x), min=-5, max=2)
         return mu, log_std.exp()
 
     def sample_action(self, state):
@@ -95,12 +116,14 @@ class GaussianActor(nn.Module):
         dist = Normal(mu, std)
         x_t = dist.rsample()  
         action = torch.tanh(x_t)  
+        
+        # High-dimensional stabilization factor (1e-6) to protect log divisions
         log_prob = dist.log_prob(x_t) - torch.log(1 - action.pow(2) + 1e-6)
         return action, log_prob.sum(dim=-1, keepdim=True)
 
 
 class SACAgent:
-    def __init__(self, state_dim=7, action_dim=7, lr=3e-4, gamma=0.99, tau=0.005):
+    def __init__(self, state_dim=7, action_dim=70, lr=3e-4, gamma=0.99, tau=0.005):
         self.gamma = gamma
         self.tau = tau
         
@@ -135,6 +158,16 @@ class SACAgent:
             else:
                 action, _ = self.actor.sample_action(state)
                 return action.cpu().numpy()[0]
+
+    def select_action_batch(self, states, evaluate=False):
+        states_tensor = torch.FloatTensor(states).to(device)
+        with torch.no_grad():
+            if evaluate:
+                mu, _ = self.actor(states_tensor)
+                return torch.tanh(mu).cpu().numpy()
+            else:
+                actions, _ = self.actor.sample_action(states_tensor)
+                return actions.cpu().numpy()
 
     def train_step(self, replay_buffer, batch_size):
         if len(replay_buffer) < batch_size:
