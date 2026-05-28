@@ -185,6 +185,7 @@ class SACAgent:
 
         self.critic_opt.zero_grad()
         critic_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.critic.parameters(), max_norm=1.0)
         self.critic_opt.step()
         
         new_actions, log_pi = self.actor.sample_action(states)
@@ -195,6 +196,7 @@ class SACAgent:
 
         self.actor_opt.zero_grad()
         actor_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.actor.parameters(), max_norm=1.0)
         self.actor_opt.step()
 
         # Detach log_pi to prevent gradients from leaking back into the actor network
