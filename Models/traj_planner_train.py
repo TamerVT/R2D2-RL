@@ -26,6 +26,7 @@ import numpy as np
 import torch
 import mujoco
 from scipy.spatial.transform import Rotation as R
+import multiprocessing
 
 from env.Environment import Environment, NodeAlignedTrajectory
 from SAC_Gripper_control import SymmetricCubeAligner, ReplayBuffer, SACAgent
@@ -40,7 +41,7 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # =============================================================================
 def compute_environment_aware_reward(
     env, true_cube_pos, true_cube_quat, current_eef_pos, current_eef_quat,
-    init_ee_pos_shifted, current_jaw_position, cube_initial_pos,
+    init_eef_pos, init_curve_p1, current_jaw_position, cube_initial_pos,
     cube_initial_quat, aligned_cube_quat, time_elapsed,
 ):
     """Dense hybrid reward with environment-aware kinematic residuals."""
@@ -48,59 +49,75 @@ def compute_environment_aware_reward(
     y_axis = rotation_matrix @ np.array([0, 1, 0])
     jaw_axis = rotation_matrix @ np.array([0, 0, 1])
 
-    fingertip_pos = current_eef_pos - (y_axis * 0.01) + (jaw_axis * 0.03)
-    distance_to_cube = np.linalg.norm(true_cube_pos - fingertip_pos)
-    at_cube_intensity = np.exp(-(distance_to_cube / 0.04) ** 2)
+    # 1. Pre-computations & Target Grasp Offset
+    fingertip_offset = (jaw_axis * 0.03) - (y_axis * 0.01)
+    target_grasp_pos = true_cube_pos - fingertip_offset
+    distance_to_target = np.linalg.norm(current_eef_pos - target_grasp_pos)
 
-    shifted_gripper_pos = fingertip_pos + (jaw_axis * distance_to_cube ** 3)
-    jaw_closed_penalty = 5 * current_jaw_position * (1 - at_cube_intensity)
-    tracking_error = np.linalg.norm(true_cube_pos - shifted_gripper_pos)
+    # Gaussian At-Cube Intensity
+    at_cube_intensity = np.exp(-(distance_to_target / 0.04) ** 2)
 
-    direction_to_cube = true_cube_pos - init_ee_pos_shifted
-    normed_opt_dir = direction_to_cube / (np.linalg.norm(direction_to_cube) + 1e-8)
-    current_vec = shifted_gripper_pos - init_ee_pos_shifted
-    t_proj = np.dot(current_vec, normed_opt_dir)
-    t_clamped = np.clip(t_proj, 0.0, np.linalg.norm(direction_to_cube))
-    normal_deviation = np.linalg.norm(current_vec - (t_clamped * normed_opt_dir))
+    # 2. Curved Approach Tunnel & Pull (Gated by distance)
+    p0 = init_eef_pos
+    p1 = init_curve_p1
+    p2 = target_grasp_pos
+    
+    # Sample 10 points along Bezier curve
+    t = np.linspace(0, 1, 10).reshape(-1, 1)
+    curve_points = (1-t)**2 * p0 + 2*(1-t)*t * p1 + t**2 * p2
+    
+    # Minimum distance to the curve (normal deviation)
+    dists_to_curve = np.linalg.norm(curve_points - current_eef_pos, axis=1)
+    normal_deviation = np.min(dists_to_curve)
+    
+    raw_reward_approach = -20.0 * distance_to_target - 5.0 * (np.exp(10.0 * np.clip(distance_to_target, 0, 0.15)) - 1)
+    
+    # Clip normal_deviation to 0.25 to prevent exponential explosion (-300,000+ rewards) 
+    # when the untrained network randomly flails the arm away from the table.
+    raw_penalty_tunnel = -50.0 * (np.exp(10.0 * np.clip(normal_deviation, 0.0, 0.25)) - 1)
+    
+    # Bundle and exponentially gate approach variables so network focuses on lift when near cube
+    bundled_approach = (raw_reward_approach + raw_penalty_tunnel) * (1 - at_cube_intensity)
 
-    penalty_tunnel = -normal_deviation
-    penalty_approach = -5.0 * (np.exp(1 * np.clip(tracking_error, 0.0, 0.15)) - 1)
-    reward_approach = -20 * tracking_error
+    # 3. Gripper Control (Exponentially Gated)
+    penalty_jaw_closed = -10.0 * (1.74533 - current_jaw_position) * (1 - at_cube_intensity)
+    reward_grasp = 2.0 * (1.74533 - current_jaw_position) * at_cube_intensity
 
-    tilt_error = -y_axis[2]
+    # 4. Orientation & Alignment
+    reward_upright = 1.0 * np.dot(y_axis, [0, 0, -1])
+    
     dot_prod = np.clip(np.abs(np.sum(aligned_cube_quat * current_eef_quat)), 0.0, 1.0)
     theta_error = 2.0 * np.arccos(dot_prod)
-    reward_orientation = -0.1 * theta_error + 0.2 * tilt_error
+    reward_align = -1.0 * theta_error
 
-    actuator_torques = env.data.qfrc_actuator[:-1].copy()
-    penalty_force = -0.001 * np.sum(np.square(actuator_torques))
-
-    reward_grasp = 2 * (1.74533 - current_jaw_position) * at_cube_intensity
-
+    # 5. Lift Constraints & Penalties
+    z_delta = true_cube_pos[2] - cube_initial_pos[2]
     reward_lift = 0.0
     cube_roll_penalty = 0.0
-    z_delta = true_cube_pos[2] - cube_initial_pos[2]
-    cube_negz_penalty = (
-        np.clip(-2000.0 * abs(z_delta), -50.0, 0.0) if z_delta < 0.0 else 0.0
-    )
     cube_xy_penalty = -50.0 * np.linalg.norm(true_cube_pos[:2] - cube_initial_pos[:2])
 
     if z_delta > 0.003:
-        reward_lift += 100.0 * z_delta
+        reward_lift = 500.0 * z_delta
         euler_angles = np.abs(
             (R.from_quat(cube_initial_quat).inv() * R.from_quat(true_cube_quat))
             .as_euler("xyz", degrees=True)
         )
         tilt_x = np.min([euler_angles[0] % 90, 90 - (euler_angles[0] % 90)])
         tilt_y = np.min([euler_angles[1] % 90, 90 - (euler_angles[1] % 90)])
-        cube_roll_penalty = -0.05 * (tilt_x + tilt_y)
+        cube_roll_penalty = -0.1 * (tilt_x + tilt_y)
+    sucess_reward = 0
+    if z_delta > 0.05:
+        sucess_reward += 10000.0
 
-    time_penalty = -0.01 * time_elapsed
+    # 6. Global Penalties
+    actuator_torques = env.data.qfrc_actuator[:-1].copy()
+    penalty_force = -0.001 * np.sum(np.square(actuator_torques))
+    penalty_time = -0.01 * time_elapsed
 
     return (
-        reward_approach + jaw_closed_penalty + reward_grasp + reward_lift
-        + reward_orientation + cube_roll_penalty + time_penalty + penalty_tunnel
-        + cube_xy_penalty + penalty_approach + cube_negz_penalty + penalty_force
+        bundled_approach + penalty_jaw_closed + reward_grasp +
+        reward_upright + reward_align + cube_xy_penalty + cube_roll_penalty +
+        reward_lift + penalty_force + penalty_time + sucess_reward
     )
 
 
@@ -205,6 +222,89 @@ def simulate_trajectory_segment(env, traj_manager, site_id, site_name,
 
 
 # =============================================================================
+# MULTIPROCESSING SIMULATION WORKERS
+# =============================================================================
+worker_env = None
+worker_aligner = None
+worker_site_id = None
+worker_jaw_qpos_adr = None
+
+def init_worker():
+    global worker_env, worker_aligner, worker_site_id, worker_jaw_qpos_adr
+    from env.Environment import Environment
+    from Models.SAC_Gripper_control import SymmetricCubeAligner
+    import mujoco
+    worker_env = Environment(render_scene=False, render_roboteye=False)
+    worker_aligner = SymmetricCubeAligner()
+    worker_site_id = mujoco.mj_name2id(worker_env.model, mujoco.mjtObj.mjOBJ_SITE, "robotgripper")
+    worker_jaw_qpos_adr = worker_env.model.joint("robot6").qposadr[0]
+
+def simulate_trajectory_task(args):
+    (
+        snap_state,
+        snapshot_physics,
+        snap_waypoints,
+        snap_sim_time,
+        init_eef_pos,
+        init_curve_p1,
+        cube_init_pos,
+        cube_init_quat,
+        cube_body_id,
+        site_name,
+        dt,
+        steps_per_segment,
+        trajectory_steps,
+        segment_duration
+    ) = args
+
+    global worker_env, worker_aligner, worker_site_id, worker_jaw_qpos_adr
+    if worker_env is None:
+        init_worker()
+
+    worker_env.reset_state(snapshot_physics)
+
+    eval_traj = NodeAlignedTrajectory()
+    eval_traj.reset(snap_state)
+    eval_traj.current_waypoints = snap_waypoints.copy()
+    eval_traj._fit_next_regular_segment()
+
+    cumulative_reward = 0.0
+    eval_done = False
+
+    for pred_node in range(trajectory_steps):
+        ik_failed = simulate_trajectory_segment(
+            worker_env, eval_traj, worker_site_id, site_name, dt, steps_per_segment,
+        )
+        if ik_failed:
+            break
+
+        eval_state, eval_cube_pos, eval_cube_quat, eval_eef_xyz, \
+            eval_eef_quat, eval_aligned = get_geometric_state(
+                worker_env, worker_site_id, cube_body_id, worker_jaw_qpos_adr, worker_aligner,
+            )
+        eval_time = snap_sim_time + (pred_node + 1) * segment_duration
+
+        step_reward = compute_environment_aware_reward(
+            worker_env, eval_cube_pos, eval_cube_quat,
+            eval_eef_xyz, eval_eef_quat,
+            init_eef_pos, init_curve_p1, eval_state[-1],
+            cube_init_pos, cube_init_quat,
+            eval_aligned, eval_time,
+        )
+        cumulative_reward += step_reward
+
+        if eval_cube_pos[2] - cube_init_pos[2] > 0.05:
+            eval_done = True
+            break
+
+    final_state, _, _, _, _, _ = get_geometric_state(
+        worker_env, worker_site_id, cube_body_id, worker_jaw_qpos_adr, worker_aligner,
+    )
+
+    return cumulative_reward, final_state, eval_done
+
+
+# =============================================================================
 # MAIN TRAINING PIPELINE
 # =============================================================================
 def main_training_loop():
@@ -232,6 +332,11 @@ def main_training_loop():
 
     print("[Training] Launching trajectory planner training loop...")
 
+    # Initialize persistent CPU simulation pool
+    num_workers = 8
+    print(f"[Training] Initializing simulation pool with {num_workers} processes...")
+    pool = multiprocessing.Pool(processes=num_workers, initializer=init_worker)
+
     for episode in range(total_episodes):
         # ======================== EPISODE SETUP ========================
         print(f'[Training] Starting Episode {episode}')
@@ -255,10 +360,14 @@ def main_training_loop():
         )
 
         # Episode-constant reward anchors
-        init_matrix = R.from_quat(eef_quat).as_matrix()
-        init_jaw_axis = init_matrix @ np.array([1, 0, 0])
-        init_dist_to_cube = np.linalg.norm(cube_init_pos - eef_xyz)
-        init_ee_pos_shifted = eef_xyz + (init_jaw_axis * init_dist_to_cube ** 3)
+        init_eef_pos = eef_xyz.copy()
+        
+        init_rot_matrix = R.from_quat(eef_quat).as_matrix()
+        init_neg_z = init_rot_matrix @ np.array([0, 0, -1])
+        init_pos_y = init_rot_matrix @ np.array([0, 1, 0])
+        
+        # Precompute Bezier control point P1 (1cm out in -Z and +Y)
+        init_curve_p1 = init_eef_pos + (init_neg_z * 0.01) + (init_pos_y * 0.01)
 
         # --- Initial trajectory from (untrained) network ---
         noisy_state = add_observation_noise(current_state)
@@ -319,89 +428,91 @@ def main_training_loop():
                 break
 
             # ========== PHASE 2: evaluate network prediction at each snapshot ==========
-            evaluated = []
+            evaluated_by_snap = [[] for _ in range(len(snapshots))]
 
             if len(snapshots) > 0:
                 # 1. Batch observation and network prediction
-                noisy_states = [add_observation_noise(snap["state"]) for snap in snapshots]
+                # Sample 10 trajectories per snapshot
+                num_samples = 10
+                flat_snapshots = []
+                noisy_states = []
+                for snap in snapshots:
+                    for _ in range(num_samples):
+                        flat_snapshots.append(snap)
+                        noisy_states.append(add_observation_noise(snap["state"]))
+                
                 batch_noisy_states = np.array(noisy_states)
                 batch_raw_actions = agent.select_action_batch(batch_noisy_states, evaluate=False)
 
-                for i, snap in enumerate(snapshots):
-                    # Rewind environment to this node
-                    env.reset_state(snap["physics"])
-
-                    noisy_snap_state = batch_noisy_states[i]
-                    snap_raw_action = batch_raw_actions[i]
-
-                    # Network predicts a 10-waypoint trajectory from this node
+                # Prepare task args for parallel simulation
+                tasks = []
+                for idx, snap in enumerate(flat_snapshots):
+                    snap_raw_action = batch_raw_actions[idx]
                     snap_scaled_deltas = scale_trajectory_action(snap_raw_action)
                     snap_waypoints = decode_trajectory_waypoints(
                         snap["state"], snap_scaled_deltas,
                     )
-
-                # Set up an evaluation trajectory manager
-                eval_traj = NodeAlignedTrajectory()
-                eval_traj.reset(snap["state"])
-                eval_traj.current_waypoints = snap_waypoints.copy()
-                eval_traj._fit_next_regular_segment()
-
-                # Simulate predicted trajectory and accumulate reward
-                cumulative_reward = 0.0
-                eval_done = False
-
-                for pred_node in range(trajectory_steps):
-                    ik_failed = simulate_trajectory_segment(
-                        env, eval_traj, site_id, site_name, dt, steps_per_segment,
+                    
+                    task_args = (
+                        snap["state"],
+                        snap["physics"],
+                        snap_waypoints,
+                        snap["sim_time"],
+                        init_eef_pos,
+                        init_curve_p1,
+                        cube_init_pos,
+                        cube_init_quat,
+                        cube_body_id,
+                        site_name,
+                        dt,
+                        steps_per_segment,
+                        trajectory_steps,
+                        segment_duration
                     )
-                    if ik_failed:
-                        break
+                    tasks.append((snap_waypoints, task_args))
 
-                    eval_state, eval_cube_pos, eval_cube_quat, eval_eef_xyz, \
-                        eval_eef_quat, eval_aligned = get_geometric_state(
-                            env, site_id, cube_body_id, jaw_qpos_adr, aligner,
-                        )
-                    eval_time = snap["sim_time"] + (pred_node + 1) * segment_duration
+                # Dispatch simulation tasks in parallel
+                sim_results = pool.map(simulate_trajectory_task, [t[1] for t in tasks])
 
-                    step_reward = compute_environment_aware_reward(
-                        env, eval_cube_pos, eval_cube_quat,
-                        eval_eef_xyz, eval_eef_quat,
-                        init_ee_pos_shifted, eval_state[-1],
-                        cube_init_pos, cube_init_quat,
-                        eval_aligned, eval_time,
+                for idx, (cumulative_reward, final_state, eval_done) in enumerate(sim_results):
+                    snap_idx = idx // num_samples
+                    snap = flat_snapshots[idx]
+                    
+                    noisy_snap_state = batch_noisy_states[idx]
+                    snap_raw_action = batch_raw_actions[idx]
+                    snap_waypoints = tasks[idx][0]
+
+                    buffer.push(
+                        noisy_snap_state, snap_raw_action,
+                        cumulative_reward, final_state, eval_done,
                     )
-                    cumulative_reward += step_reward
 
-                    if eval_cube_pos[2] - cube_init_pos[2] > 0.05:
-                        eval_done = True
-                        break
-
-                # Final state for the replay-buffer transition
-                final_state, _, _, _, _, _ = get_geometric_state(
-                    env, site_id, cube_body_id, jaw_qpos_adr, aligner,
-                )
-
-                buffer.push(
-                    noisy_snap_state, snap_raw_action,
-                    cumulative_reward, final_state, eval_done,
-                )
-                episode_reward += cumulative_reward
-
-                evaluated.append({
-                    "snapshot":  snap,
-                    "waypoints": snap_waypoints,
-                })
+                    evaluated_by_snap[snap_idx].append({
+                        "snapshot":  snap,
+                        "waypoints": snap_waypoints,
+                        "reward":    cumulative_reward,
+                    })
 
             # ========== PHASE 3: pick random entry-point as new main trajectory ==========
-            if len(evaluated) == 0:
+            has_evaluated = any(len(candidates) > 0 for candidates in evaluated_by_snap)
+            if not has_evaluated:
                 break
 
-            chosen = random.choice(evaluated)
+            valid_snap_indices = [i for i, candidates in enumerate(evaluated_by_snap) if len(candidates) > 0]
+            if len(valid_snap_indices) == 0:
+                break
+            
+            chosen_snap_idx = random.choice(valid_snap_indices)
+            candidates = evaluated_by_snap[chosen_snap_idx]
+
+            # Pick the best performing candidate trajectory for that snapshot
+            chosen = max(candidates, key=lambda x: x["reward"])
             env.reset_state(chosen["snapshot"]["physics"])
 
             current_state    = chosen["snapshot"]["state"].copy()
             current_waypoints = chosen["waypoints"].copy()
             sim_time          = chosen["snapshot"]["sim_time"]
+            episode_reward   += chosen["reward"]
 
             # Calculate time delta and update the progress bar metrics
             time_advanced = sim_time - prev_sim_time
@@ -413,7 +524,7 @@ def main_training_loop():
 
             # ========== PHASE 4: train from replay buffer ==========
             if len(buffer) > batch_size:
-                for _ in range(min(len(snapshots), 10)):
+                for _ in range(min(len(snapshots) * 2, 20)):
                     agent.train_step(buffer, batch_size)
 
         # Always close the progress bar cleanly when the loop breaks or finishes
@@ -427,7 +538,7 @@ def main_training_loop():
             f"Buffer: {len(buffer)}"
         )
 
-        if (episode + 1) % 50 == 0:
+        if (episode + 1) % 5 == 0:
             torch.save(
                 agent.actor.state_dict(),
                 os.path.join(checkpoint_dir, f"traj_actor_{episode + 1:03d}.pth"),
@@ -437,6 +548,11 @@ def main_training_loop():
                 os.path.join(checkpoint_dir, f"traj_critic_{episode + 1:03d}.pth"),
             )
             print(f"[Checkpoint] Saved at episode {episode + 1}")
+
+    print("[Training] Shutting down simulation pool...")
+    pool.close()
+    pool.join()
+    print("[Training] Pool shut down complete.")
 
 
 if __name__ == "__main__":
