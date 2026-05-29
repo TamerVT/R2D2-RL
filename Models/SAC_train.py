@@ -131,6 +131,7 @@ def compute_time_optimized_multiphase_reward(
 # =============================================================================
 def get_geometric_state(env: Environment, site_id, cube_body_id, jaw_qpos_adr, aligner):
     """Compiles a 7D relative state representation [rel_xyz, rel_euler, jaw_pos]"""
+    mujoco.mj_forward(env.model, env.data)
     cube_xyz = env.data.xpos[cube_body_id].copy()
     cube_xmat = env.data.xmat[cube_body_id].reshape(3, 3)
     cube_quat_scipy = R.from_matrix(cube_xmat).as_quat()

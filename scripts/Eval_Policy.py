@@ -59,6 +59,7 @@ def get_geometric_state(env: Environment, site_id, cube_body_id, jaw_qpos_adr, c
     """Compiles the 7D relative state representation tracking relative positions 
     and relative Euler angle deviations using the SymmetricCubeAligner.
     """
+    mujoco.mj_forward(env.model, env.data)
     env.find_xy(color_name)
     cube_xyz = env.data.xpos[cube_body_id].copy()
     cube_xmat = env.data.xmat[cube_body_id].reshape(3, 3)

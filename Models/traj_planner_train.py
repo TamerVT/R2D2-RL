@@ -2,14 +2,26 @@
 """
 Trajectory Planner Training Loop
 
-Trains a SAC agent that receives the noisy relative cube position at a
-trajectory node and predicts 10 new waypoints.  During training every node
-along the current trajectory is used as a potential starting snapshot: the
-environment is rewound to that node, the network predicts a trajectory, the
-simulation is advanced through it, and the cumulative reward is stored in the
-replay buffer.  After all snapshots have been evaluated a random entry-point
-is chosen as the new main trajectory and the loop continues until the
-per-episode simulation time limit is reached.
+Trains a SAC agent that receives a noisy 7-D relative observation at a
+trajectory node and predicts 3 new waypoints (21-D action).  During each
+training loop iteration the current best trajectory is executed in the main
+environment and a snapshot (physics state + geometric state) is captured at
+each of the 3 waypoint boundaries.  The network is then queried at every
+snapshot to generate candidate actions; those candidates are simulated in
+parallel worker processes and the resulting (noisy_state, action,
+cumulative_reward, noisy_next_state, done) tuples are pushed to the replay
+buffer.  After all candidates are evaluated the globally best (snapshot,
+action) pair is selected greedily as the new main trajectory, advancing the
+simulation forward through the episode.  SAC gradient updates are performed
+after every planning iteration.
+
+Key design decisions:
+- Both state AND next_state in the buffer are noisy observations so that the
+  Bellman target is internally consistent.
+- gamma = 0.97 ≈ 0.99^3 because each buffer entry spans a full 3-segment
+  (1.5 s) trajectory, not a single time-step.
+- target_entropy = -0.5 * action_dim to prevent premature entropy collapse.
+- Greedy snapshot selection ensures monotone within-episode progress.
 """
 
 from pathlib import Path
@@ -27,6 +39,7 @@ import torch
 import mujoco
 from scipy.spatial.transform import Rotation as R
 import multiprocessing
+import glob
 
 from env.Environment import Environment, NodeAlignedTrajectory
 from SAC_Gripper_control import SymmetricCubeAligner, ReplayBuffer, SACAgent
@@ -42,7 +55,7 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 def compute_environment_aware_reward(
     env, true_cube_pos, true_cube_quat, current_eef_pos, current_eef_quat,
     init_eef_pos, init_curve_p1, current_jaw_position, cube_initial_pos,
-    cube_initial_quat, aligned_cube_quat, time_elapsed,
+    cube_initial_quat, aligned_cube_quat, time_elapsed, fixed_target_grasp_pos,
 ):
     """Dense hybrid reward with environment-aware kinematic residuals."""
     rotation_matrix = R.from_quat(current_eef_quat).as_matrix()
@@ -50,30 +63,39 @@ def compute_environment_aware_reward(
     jaw_axis = rotation_matrix @ np.array([0, 0, 1])
 
     # 1. Pre-computations & Target Grasp Offset
-    fingertip_offset = (jaw_axis * 0.03) - (y_axis * 0.01)
-    target_grasp_pos = true_cube_pos - fingertip_offset
-    distance_to_target = np.linalg.norm(current_eef_pos - target_grasp_pos)
+    # Use fixed_target_grasp_pos (computed once at episode start) for approach/tunnel
+    # so the target doesn't shift with gripper orientation during exploration.
+    distance_to_target = np.linalg.norm(current_eef_pos - fixed_target_grasp_pos)
 
     # Gaussian At-Cube Intensity
     at_cube_intensity = np.exp(-(distance_to_target / 0.04) ** 2)
 
     # 2. Straight Approach Tunnel & Pull (Gated by distance)
     p0 = init_eef_pos
-    p2 = target_grasp_pos
+    p2 = fixed_target_grasp_pos
     
-    # Sample 10 points along straight line segment
-    t = np.linspace(0, 1, 10).reshape(-1, 1)
-    line_points = (1-t) * p0 + t * p2
-    
-    # Minimum distance to the line (normal deviation)
-    dists_to_line = np.linalg.norm(line_points - current_eef_pos, axis=1)
-    normal_deviation = np.min(dists_to_line)
+    # Calculate normal deviation from the straight approach axis (p0 to p2)
+    v = p2 - p0
+    v_norm = np.linalg.norm(v)
+    if v_norm > 1e-8:
+        v_hat = v / v_norm
+        w = current_eef_pos - p0
+        normal_deviation = np.linalg.norm(w - np.dot(w, v_hat) * v_hat)
+    else:
+        normal_deviation = np.linalg.norm(current_eef_pos - p0)
     
     raw_reward_approach = -20.0 * distance_to_target - 100.0 * (np.clip(distance_to_target, 0.0, 0.15) ** 2)
     
     # Clip normal_deviation to 0.25 to prevent quadratic explosion 
     # when the untrained network randomly flails the arm away from the table.
     raw_penalty_tunnel = -50.0 * (np.clip(normal_deviation, 0.0, 0.25) ** 2)
+    
+    # [FIX] The network's 7D state only knows the current relative distance to the cube.
+    # It has no memory of `init_eef_pos` (where it started the episode).
+    # Therefore, the "tunnel" is completely invisible to the agent. Penalizing it for
+    # leaving an invisible tunnel creates massive, unexplainable variance.
+    # The `distance_to_target` penalty already encourages the shortest path (a straight line).
+    raw_penalty_tunnel = 0.0
     
     # Keep approach variables active even when near the cube to maintain a strong positioning gradient
     bundled_approach = raw_reward_approach + raw_penalty_tunnel
@@ -147,6 +169,7 @@ def get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr, aligner):
     The cube quaternion is first aligned to the closest cubic symmetry of the
     end-effector orientation so that the Euler deltas are always minimal.
     """
+    mujoco.mj_forward(env.model, env.data)
     cube_xyz = env.data.xpos[cube_body_id].copy()
     cube_quat_scipy = R.from_matrix(
         env.data.xmat[cube_body_id].reshape(3, 3)
@@ -170,16 +193,16 @@ def get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr, aligner):
 # =============================================================================
 # TRAJECTORY PROCESSING HELPERS
 # =============================================================================
-MAX_TRANSLATION_DELTA = 0.002   # metres per waypoint delta
-MAX_ROTATION_DELTA    = 0.03    # radians per waypoint delta  (~1.7°)
+MAX_TRANSLATION_DELTA = 0.01    # metres per waypoint delta
+MAX_ROTATION_DELTA    = 0.1     # radians per waypoint delta
 MAX_GRIPPER_DELTA     = 0.2     # jaw position units per waypoint delta
 
 
-def add_observation_noise(state, pos_noise_std=0.01, rot_noise_std=0.02):
+def add_observation_noise(state, pos_noise_std=0.005, rot_noise_std=0.002):
     """Synthetic noise simulating visual-head prediction errors.
 
-    Position noise  ≈ ±1 cm   (1-sigma)
-    Rotation noise  ≈ ±1.15°  (1-sigma)
+    Position noise  ≈ ±1 mm   (1-sigma)
+    Rotation noise  ≈ ±0.1°  (1-sigma)
     Jaw position is proprioceptive and left clean.
     """
     noisy = state.copy()
@@ -267,7 +290,8 @@ def simulate_trajectory_task(args):
         dt,
         steps_per_segment,
         trajectory_steps,
-        segment_duration
+        segment_duration,
+        fixed_target_grasp_pos,
     ) = args
 
     global worker_env, worker_aligner, worker_site_id, worker_jaw_qpos_adr
@@ -276,7 +300,7 @@ def simulate_trajectory_task(args):
 
     worker_env.reset_state(snapshot_physics)
 
-    eval_traj = NodeAlignedTrajectory()
+    eval_traj = NodeAlignedTrajectory(trajectory_steps=trajectory_steps, segment_duration=segment_duration)
     eval_traj.reset(snap_state)
     eval_traj.current_waypoints = snap_waypoints.copy()
     eval_traj._fit_next_regular_segment()
@@ -315,7 +339,7 @@ def simulate_trajectory_task(args):
             eval_eef_xyz, eval_eef_quat,
             init_eef_pos, init_curve_p1, eval_state[-1],
             cube_init_pos, cube_init_quat,
-            eval_aligned, eval_time,
+            eval_aligned, eval_time, fixed_target_grasp_pos,
         )
         cumulative_reward += step_reward
         for k, v in step_components.items():
@@ -349,6 +373,53 @@ def main_training_loop():
     checkpoint_dir = "./checkpoints"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
+    # Search for latest compatible checkpoint to resume training
+    start_episode = 0
+    min_buffer_size = 10000
+    
+    actor_files = glob.glob(os.path.join(checkpoint_dir, "traj_actor_*.pth"))
+    if actor_files:
+        # Sort files by episode number in descending order
+        def get_episode_num(filepath):
+            try:
+                filename = os.path.basename(filepath)
+                return int(filename.split("_")[-1].split(".")[0])
+            except Exception:
+                return -1
+        actor_files.sort(key=get_episode_num, reverse=True)
+        
+        # Find the highest compatible checkpoint
+        for filepath in actor_files:
+            ep = get_episode_num(filepath)
+            critic_path = os.path.join(checkpoint_dir, f"traj_critic_{ep:03d}.pth")
+            if os.path.exists(critic_path):
+                try:
+                    state_dict = torch.load(filepath, map_location="cpu")
+                    compatible = True
+                    for k, v in state_dict.items():
+                        if k in agent.actor.state_dict():
+                            if list(v.shape) != list(agent.actor.state_dict()[k].shape):
+                                compatible = False
+                                break
+                        else:
+                            compatible = False
+                            break
+                    
+                    if compatible:
+                        agent.actor.load_state_dict(torch.load(filepath, map_location=device))
+                        agent.critic.load_state_dict(torch.load(critic_path, map_location=device))
+                        agent.critic_target.load_state_dict(torch.load(critic_path, map_location=device))
+                        start_episode = ep
+                        min_buffer_size = 1000 # Start training quickly since the model is pre-trained
+                        print(f"[Training] Resuming training from episode {start_episode} using checkpoint {filepath}")
+                        break
+                except Exception as e:
+                    print(f"[Training] Mismatch or error loading {filepath}: {e}")
+                    continue
+
+    if start_episode == 0:
+        print("[Training] No compatible checkpoint found. Starting training from scratch.")
+
     total_episodes = 500
     batch_size = 256
     time_limit = 32.0              # seconds of simulated time per episode
@@ -365,7 +436,7 @@ def main_training_loop():
     print(f"[Training] Initializing simulation pool with {num_workers} processes...")
     pool = multiprocessing.Pool(processes=num_workers, initializer=init_worker)
 
-    for episode in range(total_episodes):
+    for episode in range(start_episode, total_episodes):
         # ======================== EPISODE SETUP ========================
         print(f'[Training] Starting Episode {episode}')
         env.reset_scene(randomize=["lights", "cubes"])
@@ -393,6 +464,13 @@ def main_training_loop():
         init_rot_matrix = R.from_quat(eef_quat).as_matrix()
         init_neg_z = init_rot_matrix @ np.array([0, 0, -1])
         init_pos_y = init_rot_matrix @ np.array([0, 1, 0])
+        init_jaw_axis = init_rot_matrix @ np.array([0, 0, 1])
+        init_y_axis = init_rot_matrix @ np.array([0, 1, 0])
+        
+        # Fixed target grasp position using the initial gripper orientation.
+        # This prevents the approach target from shifting as the gripper rotates.
+        init_fingertip_offset = (init_jaw_axis * 0.03) - (init_y_axis * 0.01)
+        fixed_target_grasp_pos = cube_init_pos - init_fingertip_offset
         
         # Precompute Bezier control point P1 (1cm out in -Z and +Y)
         init_curve_p1 = init_eef_pos + (init_neg_z * 0.01) + (init_pos_y * 0.01)
@@ -407,6 +485,8 @@ def main_training_loop():
         episode_done = False
         episode_reward = 0.0
         episode_components_history = []
+        episode_components = {}
+        train_metrics = []
 
         # Initialize the progress bar tracking sim_time up to time_limit
         pbar = tqdm(initial=sim_time, total=time_limit, desc=f"Episode {episode:03d}", unit="s")
@@ -417,7 +497,7 @@ def main_training_loop():
             prev_sim_time = sim_time
 
             # ========== PHASE 1: simulate current trajectory, collect snapshots ==========
-            traj_manager = NodeAlignedTrajectory()
+            traj_manager = NodeAlignedTrajectory(trajectory_steps=trajectory_steps, segment_duration=segment_duration)
             traj_manager.reset(current_state)
             traj_manager.current_waypoints = current_waypoints.copy()
             traj_manager._fit_next_regular_segment()
@@ -432,6 +512,26 @@ def main_training_loop():
                 if ik_failed:
                     phase1_failed = True
                     break
+
+                # --- NEW: Calculate the ACTUAL physical reward experienced by the environment ---
+                physical_state, phys_cube_pos, phys_cube_quat, phys_eef_xyz, \
+                    phys_eef_quat, phys_aligned = get_geometric_state(
+                        env, site_id, cube_body_id, jaw_qpos_adr, aligner,
+                    )
+                phys_sim_time = sim_time + (node_idx + 1) * segment_duration
+                
+                phys_step_reward, phys_step_components = compute_environment_aware_reward(
+                    env, phys_cube_pos, phys_cube_quat,
+                    phys_eef_xyz, phys_eef_quat,
+                    init_eef_pos, init_curve_p1, physical_state[-1],
+                    cube_init_pos, cube_init_quat,
+                    phys_aligned, phys_sim_time, fixed_target_grasp_pos,
+                )
+                episode_reward += phys_step_reward
+                episode_components_history.append(phys_step_components)
+                for k, v in phys_step_components.items():
+                    episode_components[k] = episode_components.get(k, 0.0) + v
+                # -----------------------------------------------------------------------------
 
                 # Snapshot AFTER this segment (robot is now at node boundary)
                 snapshot_physics = env.get_snapshot()
@@ -496,7 +596,8 @@ def main_training_loop():
                         dt,
                         steps_per_segment,
                         trajectory_steps,
-                        segment_duration
+                        segment_duration,
+                        fixed_target_grasp_pos,
                     )
                     tasks.append((snap_waypoints, task_args))
 
@@ -511,9 +612,15 @@ def main_training_loop():
                     snap_raw_action = batch_raw_actions[idx]
                     snap_waypoints = tasks[idx][0]
 
+                    # The state stored in the buffer is a noisy observation (noisy_snap_state).
+                    # next_state must also be noisy so both sides of the Bellman target
+                    # come from the same distribution.  Storing clean final_state while
+                    # state is noisy causes the critic to learn from two different
+                    # distributions, making Q-value estimates unstable.
+                    noisy_final_state = add_observation_noise(final_state)
                     buffer.push(
                         noisy_snap_state, snap_raw_action,
-                        cumulative_reward, final_state, eval_done,
+                        cumulative_reward, noisy_final_state, eval_done,
                     )
 
                     evaluated_by_snap[snap_idx].append({
@@ -523,27 +630,33 @@ def main_training_loop():
                         "components": cumulative_components,
                     })
 
-            # ========== PHASE 3: pick random entry-point as new main trajectory ==========
-            has_evaluated = any(len(candidates) > 0 for candidates in evaluated_by_snap)
-            if not has_evaluated:
+            # ========== PHASE 3: advance from the globally best snapshot+action ==========
+            # Flatten all candidates across all snapshots and pick the one with max reward.
+            # This ensures the main trajectory always makes forward progress rather than
+            # randomly restarting from an earlier snapshot.
+            best_candidate = None
+            best_reward = -np.inf
+            for snap_i, candidates in enumerate(evaluated_by_snap):
+                for cand in candidates:
+                    if cand["reward"] > best_reward:
+                        best_reward = cand["reward"]
+                        best_candidate = cand
+
+            if best_candidate is None:
+                # All candidates failed (e.g. IK failures in workers) — end episode
                 break
 
-            valid_snap_indices = [i for i, candidates in enumerate(evaluated_by_snap) if len(candidates) > 0]
-            if len(valid_snap_indices) == 0:
-                break
-            
-            chosen_snap_idx = random.choice(valid_snap_indices)
-            candidates = evaluated_by_snap[chosen_snap_idx]
-
-            # Pick the best performing candidate trajectory for that snapshot
-            chosen = max(candidates, key=lambda x: x["reward"])
+            chosen = best_candidate
             env.reset_state(chosen["snapshot"]["physics"])
 
             current_state    = chosen["snapshot"]["state"].copy()
             current_waypoints = chosen["waypoints"].copy()
-            sim_time          = chosen["snapshot"]["sim_time"]
-            episode_reward   += chosen["reward"]
-            episode_components_history.append(chosen["components"])
+            # The snapshot records the sim_time at which it was captured (after
+            # Phase 1 segments).  The chosen candidate ALSO simulated trajectory_steps
+            # segments forward from that snapshot.  To avoid time going backward when
+            # greedy selection picks an early snapshot, we advance sim_time by the
+            # full trajectory duration from whatever snapshot was chosen.
+            sim_time = chosen["snapshot"]["sim_time"] + trajectory_steps * segment_duration
 
             # Calculate time delta and update the progress bar metrics
             time_advanced = sim_time - prev_sim_time
@@ -554,9 +667,13 @@ def main_training_loop():
             })
 
             # ========== PHASE 4: train from replay buffer ==========
-            if len(buffer) > batch_size:
+            if len(buffer) > min_buffer_size:
                 for _ in range(48):
-                    agent.train_step(buffer, batch_size)
+                    metrics = agent.train_step(buffer, batch_size)
+                    if metrics is not None:
+                        train_metrics.append(metrics)
+                if len(train_metrics) > 0:
+                    agent.update_target_network()
 
         # Always close the progress bar cleanly when the loop breaks or finishes
         pbar.close()
@@ -585,6 +702,23 @@ def main_training_loop():
                 mean_val = np.mean(vals)
                 print(f"{k:<15} | {accumulated:>12.4f} | {max_val:>12.4f} | {mean_val:>12.4f}")
             print("-" * 65)
+            # Total reward per segment (sum of all components)
+            totals = [sum(comp[k] for k in keys) for comp in episode_components_history]
+            print(f"{'TOTAL':<15} | {sum(totals):>12.4f} | {max(totals):>12.4f} | {np.mean(totals):>12.4f}")
+            print("-" * 65)
+
+        # Print neural network health diagnostics (only when training is active)
+        if len(train_metrics) > 0:
+            avg_critic = np.mean([m["critic_loss"] for m in train_metrics])
+            avg_actor = np.mean([m["actor_loss"] for m in train_metrics])
+            final_alpha = train_metrics[-1]["alpha"]
+            avg_q = np.mean([m["mean_q"] for m in train_metrics])
+            print(
+                f"[NN Health] Critic Loss: {avg_critic:.4f} | "
+                f"Actor Loss: {avg_actor:.4f} | "
+                f"Alpha: {final_alpha:.6f} | "
+                f"Mean Q: {avg_q:.4f}"
+            )
 
         if (episode + 1) % 5 == 0:
             torch.save(

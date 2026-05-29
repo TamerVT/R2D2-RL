@@ -160,7 +160,6 @@ def main():
             # Capture initial reference cube pose for absolute target tracking
             cube_xyz_ref = env.data.xpos[cube_body_id].copy()
             cube_quat_ref = R.from_matrix(env.data.xmat[cube_body_id].reshape(3, 3)).as_quat()
-            steps_in_segment = 0
             
             # Drain any stale values from the queues before beginning the episode
             drain_queue(observation_queue)
@@ -207,21 +206,20 @@ def main():
                 except Exception:
                     pass
                     
-                # 3. If update received, request the next prediction
-                if updated_received and not nn_pending:
-                    next_snap_idx, next_snap_state = traj_manager.get_snapshot_context()
-                    observation_queue.put((next_snap_state, next_snap_idx))
-                    nn_pending = True
-                
-                # If we finished a segment (7 steps at 25 Hz), update target baseline reference
-                if steps_in_segment >= steps_per_segment:
+                # If we swapped the buffer, update the baseline reference pose instantly!
+                if updated_received:
                     cube_xyz_ref = env.data.xpos[cube_body_id].copy()
                     cube_quat_ref = R.from_matrix(env.data.xmat[cube_body_id].reshape(3, 3)).as_quat()
-                    steps_in_segment = 0
                     
+                # 3. Request the next prediction when the transition segment is complete
+                if not traj_manager.is_in_transition and not nn_pending:
+                    next_snap_idx, next_snap_state = traj_manager.get_snapshot_context()
+                    if next_snap_idx < len(traj_manager.current_waypoints):
+                        observation_queue.put((next_snap_state, next_snap_idx))
+                        nn_pending = True
+                
                 # 4. Advance spline
                 target = traj_manager.step(dt)
-                steps_in_segment += 1
                 
                 # 5. Extract target pose in world space
                 rel_rotation = R.from_euler("xyz", target[3:6])

@@ -705,18 +705,33 @@ class NodeAlignedTrajectory:
         return snap_idx, snap_state
 
     def schedule_update(self, waypoint_deltas, snapshot_index):
-        """Receives new predictions from the network thread/process.
-        Decodes them safely and schedules them for the next node boundary sync.
+        """Receives new predictions from the network thread/process and swaps instantly,
+        initiating a transition segment from the current physical state.
         """
         waypoint_deltas = np.asarray(waypoint_deltas, dtype=np.float32).reshape(-1, self.state_dim)
         
         # Decode deltas relative to the exact historical snapshot node state
         base_state = self.current_waypoints[snapshot_index]
         cumulative = np.cumsum(waypoint_deltas, axis=0)
+        new_waypoints = base_state + cumulative
         
-        # Lock memory access by storing in the pending buffer
-        self.pending_waypoints = base_state + cumulative
-        self.pending_snapshot_index = snapshot_index
+        # 1. Capture the current physical state as the starting point of the transition
+        old_segment_end = self.current_state.copy()
+        
+        # 2. Target the first node of the new trajectory
+        target_new_index = 0
+        new_target_node = new_waypoints[target_new_index].copy()
+        
+        # 3. Generate the linear transition bridge
+        self.transition_coeffs = self._fit_transition_coefficients(old_segment_end, new_target_node)
+        self.is_in_transition = True
+        
+        # 4. Swap the current buffer memory completely over to the new plan
+        self.current_waypoints = new_waypoints
+        self.active_index = target_new_index
+        
+        # 5. Reset segment clock to start the transition segment from 0
+        self.time_since_segment_start = 0.0
 
     def _fit_spline_coefficients(self, start, end):
         """Computes standard boundary cubic Hermite coefficients over absolute segment duration."""
@@ -763,31 +778,6 @@ class NodeAlignedTrajectory:
             if self.is_in_transition:
                 self.is_in_transition = False
                 self.transition_coeffs = None
-
-            # Check if the network has delivered a new trajectory buffer swap request
-            if self.pending_waypoints is not None:
-                # Calculate how many segments have advanced since the snapshot.
-                segments_elapsed = max(0, self.active_index - self.pending_snapshot_index)
-                target_new_index = min(segments_elapsed, len(self.pending_waypoints) - 1)
-                
-                if target_new_index < len(self.pending_waypoints):
-                    # 1. Capture the final state of the old finishing segment
-                    old_segment_end = self.current_waypoints[self.active_index].copy()
-                    
-                    # 2. Target the corresponding node on the new trajectory
-                    new_target_node = self.pending_waypoints[target_new_index].copy()
-                    
-                    # 3. Generate the linear transition bridge over the 0.2s interval
-                    self.transition_coeffs = self._fit_transition_coefficients(old_segment_end, new_target_node)
-                    self.is_in_transition = True
-                    
-                    # 4. Swap the current buffer memory completely over to the new plan
-                    self.current_waypoints = self.pending_waypoints
-                    self.active_index = target_new_index
-                
-                # Flush pending flags
-                self.pending_waypoints = None
-                self.pending_snapshot_index = None
             else:
                 # Normal operation: Advance to the next sequential node
                 self.active_index = min(self.active_index + 1, len(self.current_waypoints) - 1)

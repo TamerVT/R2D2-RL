@@ -61,10 +61,8 @@ class TwinCritic(nn.Module):
         # Expanded to 3 dense layers with 512 feature widths
         self.q1 = nn.Sequential(
             nn.Linear(state_dim + action_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
@@ -72,10 +70,8 @@ class TwinCritic(nn.Module):
         )
         self.q2 = nn.Sequential(
             nn.Linear(state_dim + action_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
@@ -90,13 +86,10 @@ class TwinCritic(nn.Module):
 class GaussianActor(nn.Module):
     def __init__(self, state_dim=7, action_dim=70, hidden_dim=512):
         super().__init__()
-        # LayerNorm helps prevent activation saturation across high-dim heads
         self.net = nn.Sequential(
             nn.Linear(state_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU()
@@ -107,8 +100,11 @@ class GaussianActor(nn.Module):
     def forward(self, state):
         x = self.net(state)
         mu = self.mu(x)
-        # Clamping log_std tightly ensures numerical stability across all 70 values
-        log_std = torch.clamp(self.log_std(x), min=-5, max=2)
+        # Clamping log_std tightly ensures numerical stability across all 21 values
+        # A min of -3 (std ≈ 0.05) prevents the policy from collapsing into a Dirac delta.
+        # A max of 0.0 (std = 1.0) prevents the entropy bonus from exploding negatively, 
+        # since Tanh squashes anything > 1.0 into the boundaries anyway.
+        log_std = torch.clamp(self.log_std(x), min=-3, max=0.0)
         return mu, log_std.exp()
 
     def sample_action(self, state):
@@ -123,33 +119,67 @@ class GaussianActor(nn.Module):
 
 
 class SACAgent:
-    def __init__(self, state_dim=7, action_dim=70, lr=3e-4, gamma=0.99, tau=0.005):
+    def __init__(self, state_dim=7, action_dim=70, lr=3e-4, gamma=0.97, tau=0.005):
+        # gamma=0.97 ≈ 0.99^3: each buffer entry stores a 3-segment cumulative reward
+        # treated as a single Bellman step, so the effective discount on the next-state
+        # value must be gamma^trajectory_steps, not gamma^1.
         self.gamma = gamma
         self.tau = tau
         
-        # 1. Target entropy heuristic (negative of action dimension)
-        self.target_entropy = -float(action_dim)
+        # Target entropy: -0.5 * action_dim gives SAC enough room to explore during
+        # early training before collapsing to a near-deterministic policy.
+        # The standard -action_dim heuristic collapses alpha too quickly for high-dim
+        # continuous action spaces where the buffer is sparse early on.
+        # Target entropy: -0.5 * action_dim
+        self.target_entropy = -0.1 * float(action_dim)
         
-        # 2. Initialize log_alpha as a learnable tensor parameter
-        self.log_alpha = torch.zeros(1, requires_grad=True, device=device)
-        self.alpha_opt = optim.Adam([self.log_alpha], lr=lr)
-
         # Networks
         self.actor = GaussianActor(state_dim, action_dim).to(device)
         self.critic = TwinCritic(state_dim, action_dim).to(device)
         self.critic_target = TwinCritic(state_dim, action_dim).to(device)
         self.critic_target.load_state_dict(self.critic.state_dict())
 
+        # Alpha is now a FIXED constant. Auto-tuning is disabled because in a
+        # 21-D action space, the entropy bonus (-alpha * log_pi) easily reaches
+        # +17/step at alpha=0.5, completely drowning the physical reward of ~-3.5/step.
+        # At alpha=0.01, entropy bonus is ~0.35/step: enough to break ties, not enough
+        # to overpower physics.
+        self._fixed_alpha = 0.01
+
         # Optimizers
         self.actor_opt = optim.Adam(self.actor.parameters(), lr=lr)
-        self.critic_opt = optim.Adam(self.critic.parameters(), lr=lr)
+        # CRITICAL: Add weight_decay to the Critic to flatten out hallucinated Q-value
+        # spikes for out-of-distribution actions. This physically prevents overestimation divergence.
+        self.critic_opt = optim.Adam(self.critic.parameters(), lr=lr, weight_decay=1e-4)
 
-    # FIX 1: Move the property out of __init__ to the class level
     @property
     def alpha(self):
-        return self.log_alpha.exp()
+        # Fixed alpha = 0.01. No auto-tuning.
+        return torch.tensor([self._fixed_alpha], device=device)
+
+    def preprocess_state(self, state):
+        """Scale the translation components of the state vector to align feature magnitudes."""
+        if isinstance(state, list):
+            state = np.array(state)
+        if isinstance(state, np.ndarray):
+            if state.ndim == 2:
+                scaled = state.copy()
+                scaled[:, :3] *= 20.0
+                return scaled
+            else:
+                scaled = state.copy()
+                scaled[:3] *= 20.0
+                return scaled
+        elif torch.is_tensor(state):
+            scale = torch.tensor([20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 1.0], dtype=state.dtype, device=state.device)
+            if state.ndim == 2:
+                return state * scale.unsqueeze(0)
+            else:
+                return state * scale
+        return state
 
     def select_action(self, state, evaluate=False):
+        state = self.preprocess_state(state)
         state = torch.FloatTensor(state).unsqueeze(0).to(device)
         with torch.no_grad():
             if evaluate:
@@ -160,6 +190,7 @@ class SACAgent:
                 return action.cpu().numpy()[0]
 
     def select_action_batch(self, states, evaluate=False):
+        states = self.preprocess_state(states)
         states_tensor = torch.FloatTensor(states).to(device)
         with torch.no_grad():
             if evaluate:
@@ -171,8 +202,10 @@ class SACAgent:
 
     def train_step(self, replay_buffer, batch_size):
         if len(replay_buffer) < batch_size:
-            return
+            return None
         states, actions, rewards, next_states, dones = replay_buffer.sample(batch_size)
+        states = self.preprocess_state(states)
+        next_states = self.preprocess_state(next_states)
         with torch.no_grad():
             next_actions, next_log_pi = self.actor.sample_action(next_states)
             target_q1, target_q2 = self.critic_target(next_states, next_actions)
@@ -199,13 +232,17 @@ class SACAgent:
         torch.nn.utils.clip_grad_norm_(self.actor.parameters(), max_norm=1.0)
         self.actor_opt.step()
 
-        # Detach log_pi to prevent gradients from leaking back into the actor network
-        alpha_loss = -(self.log_alpha * (log_pi + self.target_entropy).detach()).mean()
-        
-        self.alpha_opt.zero_grad()
-        alpha_loss.backward()
-        self.alpha_opt.step()
+        # Target network update decoupled and moved to separate method
 
+        return {
+            "critic_loss": critic_loss.item(),
+            "actor_loss": actor_loss.item(),
+            "alpha": self.alpha.item(),
+            "mean_q": torch.min(q1_new, q2_new).mean().item(),
+        }
+
+    def update_target_network(self):
+        """Polyak target network update, called once per planning iteration."""
         for target, param in zip(self.critic_target.parameters(), self.critic.parameters()):
             target.data.copy_(target.data * (1.0 - self.tau) + param.data * self.tau)
 
