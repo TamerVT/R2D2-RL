@@ -35,13 +35,21 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # =============================================================================
 MAX_TRANSLATION_DELTA = 0.01    # metres per waypoint delta
 MAX_ROTATION_DELTA    = 0.1     # radians per waypoint delta
-MAX_GRIPPER_DELTA     = 0.2     # jaw position units per waypoint delta
+MAX_GRIPPER_DELTA     = 0.4     # jaw position units per waypoint delta
 
-def add_observation_noise(state, pos_noise_std=0.005, rot_noise_std=0.002):
+REWARD_SCALE = 0.05  # Applied at collection time, not inside GAE
+
+def add_observation_noise(state, pos_noise_std=0.001, rot_noise_std=0.002):
     """Synthetic noise simulating visual-head prediction errors."""
     noisy = state.copy()
-    noisy[:3] += np.random.normal(0, pos_noise_std, size=3)
-    noisy[3:6] += np.random.normal(0, rot_noise_std, size=3)
+    if len(state) == 13:
+        # Backward compatibility for 13D state
+        noisy[6:9] += np.random.normal(0, pos_noise_std, size=3)
+        noisy[9:12] += np.random.normal(0, rot_noise_std, size=3)
+    else:
+        # For 7D relative state
+        noisy[:3] += np.random.normal(0, pos_noise_std, size=3)
+        noisy[3:6] += np.random.normal(0, rot_noise_std, size=3)
     return noisy
 
 def scale_trajectory_action(raw_action_21d):
@@ -54,13 +62,29 @@ def scale_trajectory_action(raw_action_21d):
 
 def decode_trajectory_waypoints(base_state, scaled_deltas):
     """Cumulative-sum the per-waypoint deltas into absolute waypoints."""
+    base_rel = base_state[6:] if len(base_state) == 13 else base_state
     cumulative = np.cumsum(scaled_deltas, axis=0)
-    waypoints = (base_state + cumulative).astype(np.float32)
+    waypoints = (base_rel + cumulative).astype(np.float32)
     waypoints[:, 6] = np.clip(waypoints[:, 6], 0.0, 1.74533)
     return waypoints
 
+def reconstruct_13d_state(snap_state_7d, cube_xyz, cube_quat):
+    """Reconstruct 13-D state from 7-D snapshot state and absolute cube pose."""
+    rel_xyz = snap_state_7d[:3]
+    rel_euler = snap_state_7d[3:6]
+    jaw_pos = snap_state_7d[6]
+    
+    eef_xyz = cube_xyz - rel_xyz
+    
+    r_cube = R.from_quat(cube_quat)
+    r_rel = R.from_euler("xyz", rel_euler)
+    r_eef = r_cube * r_rel.inv()
+    eef_euler = r_eef.as_euler("xyz")
+    
+    return np.concatenate([eef_xyz, eef_euler, rel_xyz, rel_euler, [jaw_pos]])
+
 def get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr, aligner):
-    """Compiles a 7-D relative state: [rel_xyz(3), rel_euler(3), jaw_pos(1)]."""
+    """Compiles a 7-D relative state: [rel_xyz_local(3), rel_euler_local(3), jaw_pos(1)]."""
     mujoco.mj_forward(env.model, env.data)
     cube_xyz = env.data.xpos[cube_body_id].copy()
     cube_quat_scipy = R.from_matrix(
@@ -72,7 +96,10 @@ def get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr, aligner):
     mujoco.mju_mat2Quat(mj_quat, env.data.site_xmat[site_id].flatten())
     eef_quat_scipy = np.array([mj_quat[1], mj_quat[2], mj_quat[3], mj_quat[0]])
 
-    rel_xyz = cube_xyz - eef_xyz
+    # Coordinate transformation: Rotate world translation error into eef-local frame
+    rel_xyz_world = cube_xyz - eef_xyz
+    rel_xyz = R.from_quat(eef_quat_scipy).inv().apply(rel_xyz_world)
+
     aligned_cube_quat = aligner.get_closest_symmetry(cube_quat_scipy, eef_quat_scipy)
     rel_rotation = R.from_quat(eef_quat_scipy).inv() * R.from_quat(aligned_cube_quat)
     rel_euler = rel_rotation.as_euler("xyz")
@@ -82,16 +109,25 @@ def get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr, aligner):
     return state, cube_xyz, cube_quat_scipy, eef_xyz, eef_quat_scipy, aligned_cube_quat
 
 def simulate_trajectory_segment(env, traj_manager, site_id, site_name,
-                                dt, steps_per_segment, cube_body_id):
+                                dt, steps_per_segment, cube_body_id, aligner=None):
     """Advance the simulation through one trajectory segment (0.2 s)."""
     cube_xyz_ref = env.data.xpos[cube_body_id].copy()
     cube_quat_ref = R.from_matrix(env.data.xmat[cube_body_id].reshape(3, 3)).as_quat()
 
+    if aligner is not None:
+        mj_quat = np.zeros(4)
+        mujoco.mju_mat2Quat(mj_quat, env.data.site_xmat[site_id].flatten())
+        eef_quat_scipy = np.array([mj_quat[1], mj_quat[2], mj_quat[3], mj_quat[0]])
+        aligned_cube_quat_ref = aligner.get_closest_symmetry(cube_quat_ref, eef_quat_scipy)
+    else:
+        aligned_cube_quat_ref = cube_quat_ref
+
     for _ in range(steps_per_segment):
         target = traj_manager.step(dt)
         rel_rotation = R.from_euler("xyz", target[3:6])
-        target_xyz = cube_xyz_ref - target[:3]
-        target_quat = (R.from_quat(cube_quat_ref) * rel_rotation.inv()).as_quat()
+        target_quat = (R.from_quat(aligned_cube_quat_ref) * rel_rotation.inv()).as_quat()
+        # Rotate the local target delta back to world space using the target eef orientation
+        target_xyz = cube_xyz_ref - R.from_quat(target_quat).apply(target[:3])
         gripper_target = float(np.clip(target[6], 0.0, 1.74533))
         target_pose = np.concatenate([target_xyz, target_quat])
 
@@ -131,40 +167,72 @@ class PPOBuffer:
     def __len__(self):
         return len(self.states)
 
-    def get_tensors(self, critic, gamma):
+    def get_tensors(self, critic, gamma, num_workers=8):
         states_t = torch.FloatTensor(np.array(self.states)).to(device)
         actions_t = torch.FloatTensor(np.array(self.actions)).to(device)
         raw_actions_t = torch.FloatTensor(np.array(self.raw_actions)).to(device)
         log_probs_t = torch.FloatTensor(np.array(self.log_probs)).to(device)
-        rewards_t = torch.FloatTensor(np.array(self.rewards)).unsqueeze(1).to(device) * 0.05
+        rewards_t = torch.FloatTensor(np.array(self.rewards)).unsqueeze(1).to(device)
         next_states_t = torch.FloatTensor(np.array(self.next_states)).to(device)
         dones_t = torch.FloatTensor(np.array(self.dones)).unsqueeze(1).to(device)
 
         with torch.no_grad():
             values_t = critic(states_t)
             next_values_t = critic(next_states_t)
-            # TD(0) value targets
-            returns_t = rewards_t + gamma * (1.0 - dones_t) * next_values_t
-            # Advantage calculation
-            advantages_t = returns_t - values_t
-            # Normalize advantages
-            advantages_t = (advantages_t - advantages_t.mean()) / (advantages_t.std() + 1e-8)
+            
+            # Generalized Advantage Estimation (GAE)
+            lam = 0.95
+            total_transitions = states_t.size(0)
+            
+            # Since workers are interleaved (W0_S0, W1_S0, ..., W7_S0, W0_S1, ...),
+            # we reshape to (S, num_workers, 1) to compute GAE per worker trajectory.
+            S = total_transitions // num_workers
+            
+            rewards_reshaped = rewards_t.view(S, num_workers, 1)
+            dones_reshaped = dones_t.view(S, num_workers, 1)
+            values_reshaped = values_t.view(S, num_workers, 1)
+            next_values_reshaped = next_values_t.view(S, num_workers, 1)
+            
+            # delta_t = r_t + gamma * V_{t+1} * (1 - done_t) - V_t
+            delta = rewards_reshaped + gamma * next_values_reshaped * (1.0 - dones_reshaped) - values_reshaped
+            
+            advantage_reshaped = torch.zeros_like(delta)
+            gae = torch.zeros(num_workers, 1).to(device)
+            for t in reversed(range(S)):
+                mask = 1.0 - dones_reshaped[t]
+                gae = delta[t] + gamma * lam * mask * gae
+                advantage_reshaped[t] = gae
+                
+            # Flatten back to (total_transitions, 1)
+            advantage = advantage_reshaped.view(total_transitions, 1)
+            
+            # Target return is unnormalized advantage + value
+            returns_t = advantage + values_t
+            
+            # Normalize advantages for the actor policy gradient loss
+            advantages_t = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
 
-        return states_t, actions_t, raw_actions_t, log_probs_t, returns_t, advantages_t
+        return states_t, actions_t, raw_actions_t, log_probs_t, returns_t, advantages_t, values_t
 
 
 class PPOAgent:
-    def __init__(self, state_dim=7, action_dim=21, lr=3e-4, gamma=0.97, clip_eps=0.2, c_val=0.5, c_ent=0.001):
+    def __init__(self, state_dim=7, action_dim=21, lr=None, lr_actor=1e-4, lr_critic=3e-4, gamma=0.97, clip_eps=0.2, c_val=0.5, c_ent=0.01, target_kl=0.015):
         self.gamma = gamma
         self.clip_eps = clip_eps
         self.c_val = c_val
         self.c_ent = c_ent
+        if lr is not None:
+            lr_critic = lr
+            lr_actor = lr / 10.0
+        self.actor_lr = lr_actor
+        self.critic_lr = lr_critic
+        self.target_kl = target_kl
 
         self.actor = PPOActor(state_dim, action_dim).to(device)
         self.critic = PPOCritic(state_dim).to(device)
 
-        self.actor_opt = optim.Adam(self.actor.parameters(), lr=lr)
-        self.critic_opt = optim.Adam(self.critic.parameters(), lr=lr, weight_decay=1e-4)
+        self.actor_opt = optim.Adam(self.actor.parameters(), lr=self.actor_lr)
+        self.critic_opt = optim.Adam(self.critic.parameters(), lr=self.critic_lr, weight_decay=1e-4)
 
     def select_action(self, state, evaluate=False):
         """Select single action (evaluated on CPU/numpy interfaces)."""
@@ -180,16 +248,44 @@ class PPOAgent:
             actions, log_probs, raw_actions = self.actor.sample_action(states_tensor, evaluate=evaluate)
             return actions.cpu().numpy(), log_probs.cpu().numpy(), raw_actions.cpu().numpy()
 
-    def update(self, buffer, batch_size=64, K_epochs=10):
-        states, actions, raw_actions, old_log_probs, returns, advantages = buffer.get_tensors(self.critic, self.gamma)
+    def compute_kl_mean(self, old_mu_batch, old_std_batch, mu_batch, std_batch):
+        kl_per_dim = (torch.log(std_batch / old_std_batch)
+                      + (old_std_batch.pow(2.0) + (old_mu_batch - mu_batch).pow(2.0)) / (2.0 * std_batch.pow(2.0))
+                      - 0.5)
+        kl_per_sample = kl_per_dim.sum(dim=-1)
+        return kl_per_sample.mean()
+
+    def adjust_learning_rate(self, kl, current_lr, min_lr=1e-5, max_lr=1e-3):
+        new_lr = current_lr
+        if kl > self.target_kl * 2.0:
+            new_lr = max(current_lr / 1.5, min_lr)
+        elif kl < self.target_kl / 1.5 and kl > 0:
+            new_lr = min(current_lr * 1.5, max_lr)
+        return new_lr
+
+    def update(self, buffer, batch_size=256, K_epochs=10, num_workers=8):
+        states, actions, raw_actions, old_log_probs, returns, advantages, old_values = buffer.get_tensors(self.critic, self.gamma, num_workers=num_workers)
         
         actor_losses = []
         critic_losses = []
         entropies = []
         
         dataset_size = states.size(0)
+
+        # Pre-compute old policy distributions (before updates) to compute KL divergence correctly
+        with torch.no_grad():
+            old_mu, old_std = self.actor(states)
         
-        for _ in range(K_epochs):
+        for epoch in range(K_epochs):
+            # Check KL divergence at the beginning of subsequent epochs
+            if epoch > 0:
+                with torch.no_grad():
+                    new_mu, new_std = self.actor(states)
+                    kl = self.compute_kl_mean(old_mu, old_std, new_mu, new_std).item()
+                if kl > self.target_kl * 1.5:
+                    print(f"[PPO Update] Early stopping at epoch {epoch} due to KL {kl:.4f} > {self.target_kl * 1.5:.4f}")
+                    break
+
             indices = torch.randperm(dataset_size)
             for start_idx in range(0, dataset_size, batch_size):
                 end_idx = min(start_idx + batch_size, dataset_size)
@@ -200,8 +296,10 @@ class PPOAgent:
                 b_old_log_probs = old_log_probs[batch_idx]
                 b_returns = returns[batch_idx]
                 b_advantages = advantages[batch_idx]
+                b_old_values = old_values[batch_idx]
                 
                 new_log_probs, entropy = self.actor.evaluate_actions(b_states, b_raw_actions)
+                
                 ratios = torch.exp(new_log_probs - b_old_log_probs)
                 
                 # Clipped Policy Gradient Objective
@@ -209,9 +307,9 @@ class PPOAgent:
                 surr2 = torch.clamp(ratios, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * b_advantages
                 policy_loss = -torch.min(surr1, surr2).mean()
                 
-                # Value baseline regression loss
+                # Value loss (simple MSE — no clipping, which throttles learning from scratch)
                 values = self.critic(b_states)
-                value_loss = F.mse_loss(values, b_returns)
+                value_loss = (values - b_returns).pow(2).mean()
                 
                 # Joint Loss
                 loss = policy_loss + self.c_val * value_loss - self.c_ent * entropy.mean()
@@ -220,8 +318,11 @@ class PPOAgent:
                 self.actor_opt.zero_grad()
                 self.critic_opt.zero_grad()
                 loss.backward()
-                nn.utils.clip_grad_norm_(self.actor.parameters(), max_norm=0.5)
-                nn.utils.clip_grad_norm_(self.critic.parameters(), max_norm=0.5)
+                
+                # Gradient clipping
+                nn.utils.clip_grad_norm_(self.actor.parameters(), max_norm=1.0)
+                nn.utils.clip_grad_norm_(self.critic.parameters(), max_norm=1.0)
+
                 self.actor_opt.step()
                 self.critic_opt.step()
                 
@@ -229,177 +330,188 @@ class PPOAgent:
                 critic_losses.append(value_loss.item())
                 entropies.append(entropy.mean().item())
                 
+        # Adaptive Learning Rate adjustment based on KL divergence of the final updated policy (once per update step)
+        with torch.no_grad():
+            new_mu, new_std = self.actor(states)
+            final_kl = self.compute_kl_mean(old_mu, old_std, new_mu, new_std).item()
+            self.actor_lr = self.adjust_learning_rate(final_kl, self.actor_lr, min_lr=1e-5, max_lr=3e-4)
+            for param_group in self.actor_opt.param_groups:
+                param_group["lr"] = self.actor_lr
+
         return {
             "actor_loss": np.mean(actor_losses),
             "critic_loss": np.mean(critic_losses),
-            "entropy": np.mean(entropies)
+            "entropy": np.mean(entropies),
+            "kl": final_kl,
+            "lr": self.actor_lr
         }
 
 
-# =============================================================================
-# MULTIPROCESSING SIMULATION WORKERS
-# =============================================================================
-worker_env = None
-worker_aligner = None
-worker_site_id = None
-worker_jaw_qpos_adr = None
-
-def init_worker():
-    global worker_env, worker_aligner, worker_site_id, worker_jaw_qpos_adr
-    from env.Environment import Environment
+def worker_process_fn(worker_id, action_queue, result_queue):
+    """Dedicated worker process. Owns one environment and runs forever
+    until it receives None on the action_queue.
+    
+    Args:
+        worker_id: int — unique ID for this worker (0..num_workers-1)
+        action_queue: multiprocessing.Queue — receives np.ndarray actions (21,) or None to shutdown
+        result_queue: multiprocessing.Queue — sends back (state, reward, done, next_state, success, ep_history) tuples
+    """
+    from env.Environment import Environment, NodeAlignedTrajectory
     from PPO_networks import SymmetricCubeAligner
     import mujoco
-    worker_env = Environment(render_scene=False, render_roboteye=False)
-    worker_aligner = SymmetricCubeAligner()
-    worker_site_id = mujoco.mj_name2id(worker_env.model, mujoco.mjtObj.mjOBJ_SITE, "robotgripper")
-    worker_jaw_qpos_adr = worker_env.model.joint("robot6").qposadr[0]
+    import numpy as np
+    from scipy.spatial.transform import Rotation as R
 
-def simulate_trajectory_task(args):
-    (
-        snap_state,
-        snapshot_physics,
-        snap_waypoints,
-        snap_sim_time,
-        init_eef_pos,
-        init_curve_p1,
-        cube_init_pos,
-        cube_init_quat,
-        cube_body_id,
-        site_name,
-        dt,
-        steps_per_segment,
-        trajectory_steps,
-        segment_duration,
-        fixed_target_grasp_pos,
-    ) = args
-
-    global worker_env, worker_aligner, worker_site_id, worker_jaw_qpos_adr
-    if worker_env is None:
-        init_worker()
-
-    worker_env.reset_state(snapshot_physics)
-
-    eval_traj = NodeAlignedTrajectory(trajectory_steps=trajectory_steps, segment_duration=segment_duration)
-    eval_traj.reset(snap_state)
-    eval_traj.current_waypoints = snap_waypoints.copy()
-    eval_traj._fit_next_regular_segment()
-
-    cumulative_reward = 0.0
-    cumulative_components = {
-        "approach": 0.0,
-        "jaw_closed": 0.0,
-        "grasp": 0.0,
-        "upright": 0.0,
-        "align": 0.0,
-        "cube_xy": 0.0,
-        "cube_roll": 0.0,
-        "lift": 0.0,
-        "force": 0.0,
-        "time": 0.0,
-        "success": 0.0,
-    }
-    eval_done = False
-
-    for pred_node in range(trajectory_steps):
-        ik_failed = simulate_trajectory_segment(
-            worker_env, eval_traj, worker_site_id, site_name, dt, steps_per_segment, cube_body_id,
-        )
-        if ik_failed:
-            break
-
-        eval_state, eval_cube_pos, eval_cube_quat, eval_eef_xyz, \
-            eval_eef_quat, eval_aligned = get_geometric_state(
-                worker_env, worker_site_id, cube_body_id, worker_jaw_qpos_adr, worker_aligner,
-            )
-        eval_time = snap_sim_time + (pred_node + 1) * segment_duration
-
-        step_reward, step_components = compute_environment_aware_reward(
-            worker_env, eval_cube_pos, eval_cube_quat,
-            eval_eef_xyz, eval_eef_quat,
-            init_eef_pos, init_curve_p1, eval_state[-1],
-            cube_init_pos, cube_init_quat,
-            eval_aligned, eval_time, fixed_target_grasp_pos,
-        )
-        cumulative_reward += step_reward
-        for k, v in step_components.items():
-            cumulative_components[k] += v
-
-        if eval_cube_pos[2] - cube_init_pos[2] > 0.05:
-            eval_done = True
-            break
-
-    final_state, _, _, _, _, _ = get_geometric_state(
-        worker_env, worker_site_id, cube_body_id, worker_jaw_qpos_adr, worker_aligner,
-    )
-
-    return cumulative_reward, cumulative_components, final_state, eval_done
-
-
-# =============================================================================
-# MAIN TRAINING PIPELINE
-# =============================================================================
-def main_training_loop():
     env = Environment(render_scene=False, render_roboteye=False)
     aligner = SymmetricCubeAligner()
-
-    site_name = "robotgripper"
-    site_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_SITE, site_name)
+    site_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_SITE, "robotgripper")
     jaw_qpos_adr = env.model.joint("robot6").qposadr[0]
 
-    agent = PPOAgent(state_dim=7, action_dim=21)
-    buffer = PPOBuffer()
+    wstate = None  # will be set on reset
 
-    checkpoint_dir = "./checkpoints"
-    os.makedirs(checkpoint_dir, exist_ok=True)
-
-    start_episode = 0
-    update_threshold = 512
-
-    # Load latest PPO checkpoint if resuming
-    actor_files = glob.glob(os.path.join(checkpoint_dir, "ppo_actor_*.pth"))
-    if actor_files:
-        def get_episode_num(filepath):
+    def do_reset():
+        """Resets the environment and returns the initial 7D state. Sets wstate."""
+        nonlocal wstate
+        while True:
             try:
-                filename = os.path.basename(filepath)
-                return int(filename.split("_")[-1].split(".")[0])
+                env.reset_scene(randomize=["lights", "cubes"])
+                color = np.random.choice(env.colors)
+                cube_body_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, color + "_cube_body")
+                env.find_xy(color)
+
+                env.robot_set(env.after_scan, -1)
+                env.simulate_scene(env.after_scan, -1, num_cycles=1)
+                env.setclose_to_cube(radius=0.03, gripper_action=1.74533)
+
+                state, cube_init_pos, cube_init_quat, eef_xyz, eef_quat, _ = get_geometric_state(
+                    env, site_id, cube_body_id, jaw_qpos_adr, aligner
+                )
+                break
             except Exception:
-                return -1
-        actor_files.sort(key=get_episode_num, reverse=True)
-        
-        for filepath in actor_files:
-            ep = get_episode_num(filepath)
-            critic_path = os.path.join(checkpoint_dir, f"ppo_critic_{ep:03d}.pth")
-            if os.path.exists(critic_path):
-                try:
-                    agent.actor.load_state_dict(torch.load(filepath, map_location=device))
-                    # We do not load the old critic weights because returns have been scaled down by 0.05.
-                    # Starting the critic from scratch prevents massive initial gradient gradients.
-                    # agent.critic.load_state_dict(torch.load(critic_path, map_location=device))
-                    start_episode = ep
-                    print(f"[Training] Resumed training from episode {start_episode} using PPO checkpoint {filepath}")
-                    break
-                except Exception as e:
-                    print(f"[Training] Mismatch or error loading {filepath}: {e}")
-                    continue
+                continue
 
-    total_episodes = 500
-    batch_size = 64
-    time_limit = 32.0              # seconds of simulated time per episode
+        init_rot_matrix = R.from_quat(eef_quat).as_matrix()
+        init_neg_z = init_rot_matrix @ np.array([0, 0, -1])
+        init_pos_y = init_rot_matrix @ np.array([0, 1, 0])
+        init_jaw_axis = init_rot_matrix @ np.array([0, 0, 1])
+        init_y_axis = init_rot_matrix @ np.array([0, 1, 0])
 
+        init_fingertip_offset = (init_jaw_axis * 0.03) - (init_y_axis * 0.01)
+        fixed_target_grasp_pos = cube_init_pos - init_fingertip_offset
+        init_curve_p1 = eef_xyz + (init_neg_z * 0.01) + (init_pos_y * 0.01)
+
+        wstate = {
+            "sim_time": 0.0,
+            "cube_init_pos": cube_init_pos,
+            "cube_init_quat": cube_init_quat,
+            "init_eef_pos": eef_xyz.copy(),
+            "init_curve_p1": init_curve_p1,
+            "fixed_target_grasp_pos": fixed_target_grasp_pos,
+            "cube_body_id": cube_body_id,
+            "color": color,
+            "episode_components": {
+                "approach": [], "jaw_closed": [], "grasp": [], "upright": [],
+                "align": [], "cube_xy": [], "cube_roll": [], "lift": [],
+                "force": [], "time": [], "success": [],
+            },
+        }
+        return state
+
+    # Initial reset
+    current_state = do_reset()
+    # Send back the initial state (reward=0, done=False, as a handshake)
+    result_queue.put((current_state, 0.0, False, current_state, 0.0, None))
+
+    # Main loop: wait for actions, execute, send results
+    while True:
+        action = action_queue.get()
+        if action is None:
+            break  # shutdown signal
+
+        trajectory_steps = 3
+        segment_duration = 0.5
+        dt = 0.04
+        steps_per_segment = int(round(segment_duration / dt))
+        site_name = "robotgripper"
+
+        current_state_obs, _, _, _, _, _ = get_geometric_state(
+            env, site_id, wstate["cube_body_id"], jaw_qpos_adr, aligner
+        )
+
+        scaled_deltas = scale_trajectory_action(action)
+        current_waypoints = decode_trajectory_waypoints(current_state_obs, scaled_deltas)
+
+        traj_manager = NodeAlignedTrajectory(trajectory_steps=trajectory_steps, segment_duration=segment_duration)
+        traj_manager.reset(current_state_obs)
+        traj_manager.current_waypoints = current_waypoints.copy()
+        traj_manager._fit_next_regular_segment()
+
+        ik_failed = False
+        cumulative_reward = 0.0
+        episode_done = False
+
+        for node_idx in range(trajectory_steps):
+            ik_failed = simulate_trajectory_segment(
+                env, traj_manager, site_id, site_name, dt, steps_per_segment, wstate["cube_body_id"], aligner
+            )
+            if ik_failed:
+                break
+
+            phys_state, phys_cube_pos, phys_cube_quat, phys_eef_xyz, phys_eef_quat, phys_aligned = get_geometric_state(
+                env, site_id, wstate["cube_body_id"], jaw_qpos_adr, aligner
+            )
+            wstate["sim_time"] += segment_duration
+
+            step_reward, step_components = compute_environment_aware_reward(
+                env, phys_cube_pos, phys_cube_quat,
+                phys_eef_xyz, phys_eef_quat,
+                wstate["init_eef_pos"], wstate["init_curve_p1"], phys_state[-1],
+                wstate["cube_init_pos"], wstate["cube_init_quat"],
+                phys_aligned, wstate["sim_time"], wstate["fixed_target_grasp_pos"]
+            )
+            cumulative_reward += step_reward
+            for k, v in step_components.items():
+                wstate["episode_components"][k].append(v)
+
+            if phys_cube_pos[2] - wstate["cube_init_pos"][2] > 0.05:
+                episode_done = True
+                break
+
+        if wstate["sim_time"] >= 32.0 or ik_failed:
+            episode_done = True
+
+        final_state, final_cube_pos, _, _, _, _ = get_geometric_state(
+            env, site_id, wstate["cube_body_id"], jaw_qpos_adr, aligner
+        )
+        success = float(final_cube_pos[2] - wstate["cube_init_pos"][2] > 0.05)
+
+        if episode_done:
+            ep_history = wstate["episode_components"].copy()
+            next_state = do_reset()
+        else:
+            ep_history = None
+            next_state = final_state
+
+        result_queue.put((current_state_obs, cumulative_reward * REWARD_SCALE, episode_done, next_state, success, ep_history))
+
+
+# =============================================================================
+# VALIDATION/EVALUATION LOOP
+# =============================================================================
+def run_validation(agent, env, site_id, jaw_qpos_adr, aligner, num_episodes=5):
+    """Evaluates the agent's current policy on validation episodes sequentially (no branching)."""
+    print(f"\n[Validation] Running {num_episodes} validation episodes...")
+    val_rewards = []
+    successes = 0
+    
+    site_name = "robotgripper"
     trajectory_steps = 3
-    segment_duration = 0.5         # seconds per trajectory segment
-    dt = 0.04                      # policy timestep (25 Hz)
-    steps_per_segment = int(round(segment_duration / dt))   # 12 steps (0.48 seconds total per segment)
-
-    print("[Training] Launching PPO trajectory planner training loop...")
-
-    # Initialize persistent CPU simulation pool
-    num_workers = 8
-    print(f"[Training] Initializing simulation pool with {num_workers} processes...")
-    pool = multiprocessing.Pool(processes=num_workers, initializer=init_worker)
-
-    for episode in range(start_episode, total_episodes):
-        print(f'[Training] Starting Episode {episode}')
+    segment_duration = 0.5
+    dt = 0.04
+    steps_per_segment = int(round(segment_duration / dt))
+    time_limit = 32.0
+    
+    for ep in range(num_episodes):
         env.reset_scene(randomize=["lights", "cubes"])
         color = np.random.choice(env.colors)
         cube_body_id = mujoco.mj_name2id(
@@ -429,232 +541,301 @@ def main_training_loop():
         fixed_target_grasp_pos = cube_init_pos - init_fingertip_offset
         init_curve_p1 = init_eef_pos + (init_neg_z * 0.01) + (init_pos_y * 0.01)
 
-        # Initial forward trajectory setup from actor prediction
-        noisy_state = add_observation_noise(current_state)
-        raw_action, log_prob, raw_x_t = agent.select_action(noisy_state, evaluate=False)
-        scaled_deltas = scale_trajectory_action(raw_action)
-        current_waypoints = decode_trajectory_waypoints(current_state, scaled_deltas)
-
         sim_time = 0.0
         episode_done = False
         episode_reward = 0.0
-        episode_components_history = []
-        episode_components = {}
-        train_metrics = []
-
-        pbar = tqdm(initial=sim_time, total=time_limit, desc=f"Episode {episode:03d}", unit="s")
 
         while sim_time < time_limit and not episode_done:
-            prev_sim_time = sim_time
+            # Deterministic action selection from policy
+            action, _, _ = agent.select_action(current_state, evaluate=True)
+            scaled_deltas = scale_trajectory_action(action)
+            current_waypoints = decode_trajectory_waypoints(current_state, scaled_deltas)
 
-            # ========== PHASE 1: simulate current trajectory, collect snapshots ==========
             traj_manager = NodeAlignedTrajectory(trajectory_steps=trajectory_steps, segment_duration=segment_duration)
             traj_manager.reset(current_state)
             traj_manager.current_waypoints = current_waypoints.copy()
             traj_manager._fit_next_regular_segment()
 
-            snapshots = []
-            phase1_failed = False
-
+            ik_failed = False
             for node_idx in range(trajectory_steps):
                 ik_failed = simulate_trajectory_segment(
-                    env, traj_manager, site_id, site_name, dt, steps_per_segment, cube_body_id,
+                    env, traj_manager, site_id, site_name, dt, steps_per_segment, cube_body_id, aligner
                 )
                 if ik_failed:
-                    phase1_failed = True
                     break
 
-                physical_state, phys_cube_pos, phys_cube_quat, phys_eef_xyz, \
-                    phys_eef_quat, phys_aligned = get_geometric_state(
-                        env, site_id, cube_body_id, jaw_qpos_adr, aligner,
-                    )
-                phys_sim_time = sim_time + (node_idx + 1) * segment_duration
+                phys_state, phys_cube_pos, phys_cube_quat, phys_eef_xyz, phys_eef_quat, phys_aligned = get_geometric_state(
+                    env, site_id, cube_body_id, jaw_qpos_adr, aligner
+                )
+                sim_time += segment_duration
                 
-                phys_step_reward, phys_step_components = compute_environment_aware_reward(
-                    env, phys_cube_pos, phys_cube_quat,
-                    phys_eef_xyz, phys_eef_quat,
-                    init_eef_pos, init_curve_p1, physical_state[-1],
-                    cube_init_pos, cube_init_quat,
-                    phys_aligned, phys_sim_time, fixed_target_grasp_pos,
-                )
-                episode_reward += phys_step_reward
-                episode_components_history.append(phys_step_components)
-                for k, v in phys_step_components.items():
-                    episode_components[k] = episode_components.get(k, 0.0) + v
-
-                snapshot_physics = env.get_snapshot()
-                snap_state, snap_cube_pos, _, _, _, _ = get_geometric_state(
-                    env, site_id, cube_body_id, jaw_qpos_adr, aligner,
-                )
-                node_sim_time = sim_time + (node_idx + 1) * segment_duration
-
-                snapshots.append({
-                    "physics": snapshot_physics,
-                    "state":   snap_state.copy(),
-                    "sim_time": node_sim_time,
-                })
-
-                if snap_cube_pos[2] - cube_init_pos[2] > 0.05:
+                if phys_cube_pos[2] - cube_init_pos[2] > 0.05:
                     episode_done = True
                     break
 
-            if phase1_failed or len(snapshots) == 0:
-                break
-            if episode_done:
-                break
+                phys_step_reward, _ = compute_environment_aware_reward(
+                    env, phys_cube_pos, phys_cube_quat,
+                    phys_eef_xyz, phys_eef_quat,
+                    init_eef_pos, init_curve_p1, phys_state[-1],
+                    cube_init_pos, cube_init_quat,
+                    phys_aligned, sim_time, fixed_target_grasp_pos,
+                )
+                episode_reward += phys_step_reward * REWARD_SCALE
 
-            # ========== PHASE 2: evaluate network prediction at each snapshot ==========
-            evaluated_by_snap = [[] for _ in range(len(snapshots))]
-
-            if len(snapshots) > 0:
-                num_samples = 5
-                flat_snapshots = []
-                noisy_states = []
-                for snap in snapshots:
-                    for _ in range(num_samples):
-                        flat_snapshots.append(snap)
-                        noisy_states.append(add_observation_noise(snap["state"]))
+            if ik_failed:
+                break
                 
-                batch_noisy_states = np.array(noisy_states)
-                batch_actions, batch_log_probs, batch_raw_actions = agent.select_action_batch(batch_noisy_states, evaluate=False)
+            current_state, final_cube_pos, _, _, _, _ = get_geometric_state(
+                env, site_id, cube_body_id, jaw_qpos_adr, aligner
+            )
 
-                tasks = []
-                for idx, snap in enumerate(flat_snapshots):
-                    snap_action = batch_actions[idx]
-                    snap_scaled_deltas = scale_trajectory_action(snap_action)
-                    snap_waypoints = decode_trajectory_waypoints(
-                        snap["state"], snap_scaled_deltas,
-                    )
-                    
-                    task_args = (
-                        snap["state"],
-                        snap["physics"],
-                        snap_waypoints,
-                        snap["sim_time"],
-                        init_eef_pos,
-                        init_curve_p1,
-                        cube_init_pos,
-                        cube_init_quat,
-                        cube_body_id,
-                        site_name,
-                        dt,
-                        steps_per_segment,
-                        trajectory_steps,
-                        segment_duration,
-                        fixed_target_grasp_pos,
-                    )
-                    tasks.append((snap_waypoints, task_args))
+        if final_cube_pos[2] - cube_init_pos[2] > 0.05:
+            successes += 1
+        val_rewards.append(episode_reward)
 
-                # Dispatch simulation tasks in parallel
-                sim_results = pool.map(simulate_trajectory_task, [t[1] for t in tasks])
+    mean_reward = np.mean(val_rewards) if val_rewards else -float('inf')
+    success_rate = successes / num_episodes if num_episodes > 0 else 0.0
+    print(f"[Validation] Results -> Success Rate: {success_rate*100:.1f}% | Mean Reward: {mean_reward:.4f}")
+    return mean_reward, success_rate
 
-                for idx, (cumulative_reward, cumulative_components, final_state, eval_done) in enumerate(sim_results):
-                    snap_idx = idx // num_samples
-                    snap = flat_snapshots[idx]
-                    
-                    noisy_snap_state = batch_noisy_states[idx]
-                    snap_action = batch_actions[idx]
-                    snap_raw_action = batch_raw_actions[idx]
-                    snap_log_prob = batch_log_probs[idx]
-                    snap_waypoints = tasks[idx][0]
 
-                    noisy_final_state = add_observation_noise(final_state)
-                    
-                    # Store rollout transition in PPO Buffer
-                    buffer.push(
-                        noisy_snap_state, snap_action, snap_raw_action,
-                        snap_log_prob, cumulative_reward, noisy_final_state, eval_done,
-                    )
+# =============================================================================
+# MAIN TRAINING PIPELINE
+# =============================================================================
+def main_training_loop():
+    env = Environment(render_scene=False, render_roboteye=False)
+    aligner = SymmetricCubeAligner()
 
-                    evaluated_by_snap[snap_idx].append({
-                        "snapshot":  snap,
-                        "waypoints": snap_waypoints,
-                        "reward":    cumulative_reward,
-                        "components": cumulative_components,
-                    })
+    site_name = "robotgripper"
+    site_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_SITE, site_name)
+    jaw_qpos_adr = env.model.joint("robot6").qposadr[0]
 
-            # ========== PHASE 3: advance from the globally best snapshot+action ==========
-            best_candidate = None
-            best_reward = -np.inf
-            for snap_i, candidates in enumerate(evaluated_by_snap):
-                for cand in candidates:
-                    if cand["reward"] > best_reward:
-                        best_reward = cand["reward"]
-                        best_candidate = cand
+    agent = PPOAgent(state_dim=7, action_dim=21)
+    buffer = PPOBuffer()
 
-            if best_candidate is None:
-                break
+    checkpoint_dir = "./checkpoints"
+    os.makedirs(checkpoint_dir, exist_ok=True)
 
-            chosen = best_candidate
-            env.reset_state(chosen["snapshot"]["physics"])
+    start_episode = 0
+    update_threshold = 2048
+    best_success_rate = 0.0
+    best_val_reward = -float('inf')
 
-            current_state    = chosen["snapshot"]["state"].copy()
-            current_waypoints = chosen["waypoints"].copy()
-            sim_time = chosen["snapshot"]["sim_time"] + trajectory_steps * segment_duration
+    # Load latest PPO checkpoint if resuming
+    actor_files = glob.glob(os.path.join(checkpoint_dir, "ppo_actor_*.pth"))
+    if actor_files:
+        def get_episode_num(filepath):
+            try:
+                filename = os.path.basename(filepath)
+                return int(filename.split("_")[-1].split(".")[0])
+            except Exception:
+                return -1
+        actor_files.sort(key=get_episode_num, reverse=True)
+        
+        for filepath in actor_files:
+            ep = get_episode_num(filepath)
+            critic_path = os.path.join(checkpoint_dir, f"ppo_critic_{ep:03d}.pth")
+            if os.path.exists(critic_path):
+                try:
+                    agent.actor.load_state_dict(torch.load(filepath, map_location=device))
+                    agent.critic.load_state_dict(torch.load(critic_path, map_location=device))
+                    start_episode = ep
+                    print(f"[Training] Resumed training from episode {start_episode} using PPO checkpoint {filepath}")
+                    break
+                except Exception as e:
+                    print(f"[Training] Mismatch or error loading {filepath}: {e}")
+                    continue
 
-            time_advanced = sim_time - prev_sim_time
-            pbar.update(time_advanced)
-            pbar.set_postfix({
-                "reward": f"{episode_reward:.2f}",
-                "buffer": len(buffer)
-            })
+    total_episodes = 15000
+    batch_size = 256
+    time_limit = 32.0              # seconds of simulated time per episode
 
-            # ========== PHASE 4: train from PPO buffer when buffer threshold reached ==========
-            if len(buffer) >= update_threshold:
-                print(f"\n[Training] Triggering PPO Update on {len(buffer)} transitions...")
-                metrics = agent.update(buffer, batch_size=batch_size, K_epochs=10)
-                buffer.clear()
-                train_metrics.append(metrics)
-                print(
-                    f"[Training] PPO Update metrics -> Actor Loss: {metrics['actor_loss']:.4f} | "
-                    f"Critic Loss: {metrics['critic_loss']:.4f} | Entropy: {metrics['entropy']:.4f}"
+    trajectory_steps = 3
+    segment_duration = 0.5         # seconds per trajectory segment
+    dt = 0.04                      # policy timestep (25 Hz)
+    steps_per_segment = int(round(segment_duration / dt))   # 12 steps (0.48 seconds total per segment)
+
+    print("[Training] Launching PPO trajectory planner training loop...")
+
+    # Initialize persistent CPU simulation pool
+    num_workers = 8
+    print(f"[Training] Initializing {num_workers} dedicated worker processes...")
+    action_queues = [multiprocessing.Queue() for _ in range(num_workers)]
+    result_queues = [multiprocessing.Queue() for _ in range(num_workers)]
+    workers = []
+    for i in range(num_workers):
+        p = multiprocessing.Process(target=worker_process_fn, args=(i, action_queues[i], result_queues[i]))
+        p.start()
+        workers.append(p)
+
+    # Collect initial states from each worker's handshake message
+    print("[Training] Waiting for worker environments to initialize...")
+    current_states = []
+    for i in range(num_workers):
+        init_state, _, _, _, _, _ = result_queues[i].get()
+        current_states.append(init_state)
+    current_states = np.array(current_states)
+
+    # Episode metrics tracking across workers
+    episode_rewards = np.zeros(num_workers)
+    total_episodes_finished = 0
+    total_successes = 0
+
+    moving_rewards = []
+    moving_success_rates = []
+
+    # One update requires update_threshold transitions in total.
+    # Each step collects num_workers transitions.
+    steps_per_update = update_threshold // num_workers
+
+    print(f"[Training] Starting training loop from iteration {start_episode}. Steps per update: {steps_per_update}")
+
+    for iteration in range(start_episode, total_episodes):
+        # Collect transitions from parallel rollouts
+        iteration_episodes = []
+        # Initialize noisy_states at the start of iteration rollouts
+        noisy_states = np.array([add_observation_noise(s) for s in current_states])
+        for step in tqdm(range(steps_per_update), desc=f"Iteration {iteration:03d} Rollouts", leave=False):
+            # 1. Select action batch from policy (using noisy states for exploration)
+            batch_actions, batch_log_probs, batch_raw_actions = agent.select_action_batch(noisy_states, evaluate=False)
+
+            # Dispatch actions to dedicated worker processes
+            for i in range(num_workers):
+                action_queues[i].put(batch_actions[i])
+
+            # Collect results (blocks until each worker finishes its step)
+            results = [result_queues[i].get() for i in range(num_workers)]
+
+            # 3. Store transitions in buffer and track rewards
+            next_states = []
+            noisy_next_states = []
+            for i in range(num_workers):
+                state_i, reward_i, done_i, next_state_i, success_i, ep_history_i = results[i]
+                
+                noisy_next_state_i = add_observation_noise(next_state_i)
+                noisy_next_states.append(noisy_next_state_i)
+
+                buffer.push(
+                    noisy_states[i], batch_actions[i], batch_raw_actions[i],
+                    batch_log_probs[i], reward_i, noisy_next_state_i, done_i
                 )
 
-        pbar.close()
+                episode_rewards[i] += reward_i
+                next_states.append(next_state_i)
 
-        # ======================== EPISODE COMPLETE ========================
-        print(
-            f"Episode {episode:03d} | "
-            f"Reward: {episode_reward:.4f} | "
-            f"Sim Time: {sim_time:.2f}s | "
-            f"Buffer Transitions: {len(buffer)}"
-        )
+                if done_i:
+                    total_episodes_finished += 1
+                    total_successes += success_i
+                    moving_rewards.append(episode_rewards[i])
+                    moving_success_rates.append(success_i)
+                    if len(moving_rewards) > 100:
+                        moving_rewards.pop(0)
+                        moving_success_rates.pop(0)
+                    
+                    if ep_history_i is not None:
+                        iteration_episodes.append(ep_history_i)
+                    
+                    episode_rewards[i] = 0.0
 
-        if len(episode_components_history) > 0:
+            current_states = np.array(next_states)
+            noisy_states = np.array(noisy_next_states)
+
+        # Print the aggregated reward component breakdown table for this iteration
+        if iteration_episodes:
             print("-" * 65)
-            print(f"Reward Component Breakdown for Episode {episode:03d}:")
+            print(f"Aggregated Reward Component Breakdown for Iteration {iteration} ({len(iteration_episodes)} episodes finished):")
             print(f"{'Component':<15} | {'Accumulated':<12} | {'Max Segment':<12} | {'Mean Segment':<12}")
             print("-" * 65)
             keys = [
                 "approach", "jaw_closed", "grasp", "upright", "align",
                 "cube_xy", "cube_roll", "lift", "force", "time", "success"
             ]
+            
+            accumulated_sums = {k: [] for k in keys}
+            max_vals = {k: [] for k in keys}
+            mean_vals = {k: [] for k in keys}
+            total_accumulated = []
+            total_max = []
+            total_mean = []
+            
+            for ep_hist in iteration_episodes:
+                num_steps = len(ep_hist["approach"])
+                ep_totals = [sum(ep_hist[k][j] for k in keys) for j in range(num_steps)]
+                total_accumulated.append(sum(ep_totals))
+                total_max.append(max(ep_totals) if ep_totals else 0.0)
+                total_mean.append(np.mean(ep_totals) if ep_totals else 0.0)
+                
+                for k in keys:
+                    vals = ep_hist[k]
+                    accumulated_sums[k].append(sum(vals))
+                    max_vals[k].append(max(vals) if vals else 0.0)
+                    mean_vals[k].append(np.mean(vals) if vals else 0.0)
+            
             for k in keys:
-                vals = [comp[k] for comp in episode_components_history]
-                accumulated = sum(vals)
-                max_val = max(vals)
-                mean_val = np.mean(vals)
-                print(f"{k:<15} | {accumulated:>12.4f} | {max_val:>12.4f} | {mean_val:>12.4f}")
+                mean_accumulated = np.mean(accumulated_sums[k])
+                mean_max = np.mean(max_vals[k])
+                mean_mean = np.mean(mean_vals[k])
+                print(f"{k:<15} | {mean_accumulated:>12.4f} | {mean_max:>12.4f} | {mean_mean:>12.4f}")
             print("-" * 65)
-            totals = [sum(comp[k] for k in keys) for comp in episode_components_history]
-            print(f"{'TOTAL':<15} | {sum(totals):>12.4f} | {max(totals):>12.4f} | {np.mean(totals):>12.4f}")
+            print(f"{'TOTAL':<15} | {np.mean(total_accumulated):>12.4f} | {np.mean(total_max):>12.4f} | {np.mean(total_mean):>12.4f}")
             print("-" * 65)
 
-        if (episode + 1) % 5 == 0:
+        # 4. Trigger PPO update
+        print(f"\n[Training] Triggering PPO Update on {len(buffer)} transitions...")
+        metrics = agent.update(buffer, batch_size=batch_size, K_epochs=10, num_workers=num_workers)
+        buffer.clear()
+
+        # Log training metrics
+        mean_rew = np.mean(moving_rewards) if moving_rewards else 0.0
+        mean_succ = np.mean(moving_success_rates) if moving_success_rates else 0.0
+        print(
+            f"Iteration {iteration:03d} | Finished Episodes: {total_episodes_finished} | "
+            f"Moving Mean Reward: {mean_rew:.2f} | Moving Success Rate: {mean_succ*100:.1f}%"
+        )
+        print(
+            f"[Training] PPO Update metrics -> Actor Loss: {metrics['actor_loss']:.4f} | "
+            f"Critic Loss: {metrics['critic_loss']:.4f} | Entropy: {metrics['entropy']:.4f} | "
+            f"KL: {metrics['kl']:.4f} | LR: {metrics['lr']:.2e}"
+        )
+
+        # Fallback periodic checkpoints (every 10 iterations)
+        if (iteration + 1) % 10 == 0:
             torch.save(
                 agent.actor.state_dict(),
-                os.path.join(checkpoint_dir, f"ppo_actor_{episode + 1:03d}.pth"),
+                os.path.join(checkpoint_dir, f"ppo_actor_{iteration + 1:03d}.pth"),
             )
             torch.save(
                 agent.critic.state_dict(),
-                os.path.join(checkpoint_dir, f"ppo_critic_{episode + 1:03d}.pth"),
+                os.path.join(checkpoint_dir, f"ppo_critic_{iteration + 1:03d}.pth"),
             )
-            print(f"[Checkpoint] Saved PPO checkpoints at episode {episode + 1}")
+            print(f"[Checkpoint] Saved PPO checkpoints at iteration {iteration + 1}")
 
-    print("[Training] Shutting down simulation pool...")
-    pool.close()
-    pool.join()
-    print("[Training] Pool shut down complete.")
+        # Validation-based checkpoint saving (every 10 iterations)
+        if (iteration + 1) % 10 == 0:
+            val_reward, val_success = run_validation(
+                agent, env, site_id, jaw_qpos_adr, aligner, num_episodes=5
+            )
+            if val_success > best_success_rate or (val_success == best_success_rate and val_reward > best_val_reward):
+                best_success_rate = val_success
+                best_val_reward = val_reward
+                torch.save(
+                    agent.actor.state_dict(),
+                    os.path.join(checkpoint_dir, "ppo_actor_best.pth"),
+                )
+                torch.save(
+                    agent.critic.state_dict(),
+                    os.path.join(checkpoint_dir, "ppo_critic_best.pth"),
+                )
+                print(f"[Checkpoint] New BEST model saved! Success rate: {best_success_rate*100:.1f}%, Mean Reward: {best_val_reward:.4f}")
+
+    print("[Training] Shutting down worker processes...")
+    for q in action_queues:
+        q.put(None)  # shutdown signal
+    for p in workers:
+        p.join(timeout=10.0)
+        if p.is_alive():
+            p.terminate()
+    print("[Training] All workers shut down.")
 
 if __name__ == "__main__":
     main_training_loop()

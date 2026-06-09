@@ -32,3 +32,6 @@ Desktop.ini
 collected_data/
 checkpoints/
 videos/
+scratch/
+checkpoints_direct/
+.vscode/

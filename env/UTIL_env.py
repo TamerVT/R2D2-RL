@@ -198,6 +198,9 @@ def ik_solver_6dof_method(
     # ------------------------------------------------------------------
     # 5. Optimization Loop
     # ------------------------------------------------------------------
+    best_q = current_q.copy()
+    best_error = float('inf')
+
     for step in range(max_iter):
         self.data.qpos[start : start + 5] = current_q
         mujoco.mj_fwdPosition(self.model, self.data)
@@ -214,10 +217,17 @@ def ik_solver_6dof_method(
 
         # Monitor convergence to actual coordinates
         true_pos_error = target_xyz - current_xyz
-        
-        # Note: Because 5-DoF arms rarely reach 0 orientation error, we exit 
-        # when the positional standard tolerance is successfully cleared.
-        if np.linalg.norm(true_pos_error) < tol:
+        true_pos_norm = np.linalg.norm(true_pos_error)
+        true_rot_norm = np.linalg.norm(rot_error)
+
+        # Track the configuration with the minimum combined tracking error
+        current_error = true_pos_norm + 0.01 * true_rot_norm
+        if current_error < best_error:
+            best_error = current_error
+            best_q = current_q.copy()
+
+        # Exit when the positional standard tolerance is successfully cleared.
+        if true_pos_norm < tol:
             break
 
         # Slicing Jacobians for 5 active arm joints
@@ -228,14 +238,27 @@ def ik_solver_6dof_method(
         J_pos = jac_translate[:, dof_start : dof_start + 5]
         J_rot = jac_rotate[:, dof_start : dof_start + 5]
 
+        # Upright regularization: pull local Y-axis towards [0, 0, -1]
+        y_eef = site_xmat[:, 1]
+        y_cross = np.array([
+            [0.0, -y_eef[2], y_eef[1]],
+            [y_eef[2], 0.0, -y_eef[0]],
+            [-y_eef[1], y_eef[0], 0.0]
+        ])
+        J_upright = -y_cross @ J_rot
+        upright_err = np.array([0.0, 0.0, -1.0]) - y_eef
+        upright_weight = 0.05
+
         weighted_deltas = np.concatenate([
             pos_error * pos_weight,
             rot_error * rot_weight,
+            upright_err * upright_weight,
         ])
 
         J_weighted = np.vstack([
             J_pos * pos_weight,
             J_rot * rot_weight,
+            J_upright * upright_weight,
         ])
 
         # Mathematical System Solving via Damped Least Squares
@@ -255,6 +278,9 @@ def ik_solver_6dof_method(
 
         current_q += delta_q
         current_q = np.clip(current_q, joint_ranges[:, 0], joint_ranges[:, 1])
+
+    # Enforce best configuration found
+    current_q = best_q
 
     # ------------------------------------------------------------------
     # 6. Final Evaluation & Cleanup

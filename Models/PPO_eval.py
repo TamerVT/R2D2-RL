@@ -41,7 +41,7 @@ def compute_worker(observation_queue, trajectory_queue, checkpoint_path, device_
     device = torch.device(device_str)
     
     print(f"[Compute Worker] Initializing PPOActor on {device_str}...")
-    actor = PPOActor(state_dim=7, action_dim=21)
+    actor = PPOActor(state_dim=7, action_dim=21).to(device)
     actor.load_state_dict(torch.load(checkpoint_path, map_location=device))
     actor.eval()
     print("[Compute Worker] Model loaded successfully.")
@@ -164,6 +164,11 @@ def main():
             cube_xyz_ref = env.data.xpos[cube_body_id].copy()
             cube_quat_ref = R.from_matrix(env.data.xmat[cube_body_id].reshape(3, 3)).as_quat()
             
+            mj_quat = np.zeros(4)
+            mujoco.mju_mat2Quat(mj_quat, env.data.site_xmat[site_id].flatten())
+            eef_quat_scipy = np.array([mj_quat[1], mj_quat[2], mj_quat[3], mj_quat[0]])
+            aligned_cube_quat_ref = aligner.get_closest_symmetry(cube_quat_ref, eef_quat_scipy)
+            
             # Drain any stale values from the queues before beginning the episode
             drain_queue(observation_queue)
             drain_queue(trajectory_queue)
@@ -178,7 +183,7 @@ def main():
                 trajectory_steps=trajectory_steps, 
                 segment_duration=segment_duration
             )
-            traj_manager.reset(current_state)
+            traj_manager.reset(current_state[6:] if len(current_state) == 13 else current_state)
             
             # Kickstart the handshake by sending the first snapshot
             snap_idx, snap_state = traj_manager.get_snapshot_context()
@@ -214,8 +219,12 @@ def main():
                     cube_xyz_ref = env.data.xpos[cube_body_id].copy()
                     cube_quat_ref = R.from_matrix(env.data.xmat[cube_body_id].reshape(3, 3)).as_quat()
                     
+                    mj_quat = np.zeros(4)
+                    mujoco.mju_mat2Quat(mj_quat, env.data.site_xmat[site_id].flatten())
+                    eef_quat_scipy = np.array([mj_quat[1], mj_quat[2], mj_quat[3], mj_quat[0]])
+                    aligned_cube_quat_ref = aligner.get_closest_symmetry(cube_quat_ref, eef_quat_scipy)
+                    
                 # 3. Request the next prediction when the transition segment is complete
-                if not traj_manager.is_in_transition and not nn_pending:
                     next_snap_idx, next_snap_state = traj_manager.get_snapshot_context()
                     if next_snap_idx < len(traj_manager.current_waypoints):
                         observation_queue.put((next_snap_state, next_snap_idx))
@@ -226,8 +235,8 @@ def main():
                 
                 # 5. Extract target pose in world space
                 rel_rotation = R.from_euler("xyz", target[3:6])
-                target_xyz = cube_xyz_ref - target[:3]
-                target_quat = (R.from_quat(cube_quat_ref) * rel_rotation.inv()).as_quat()
+                target_quat = (R.from_quat(aligned_cube_quat_ref) * rel_rotation.inv()).as_quat()
+                target_xyz = cube_xyz_ref - R.from_quat(target_quat).apply(target[:3])
                 gripper_target = float(np.clip(target[6], 0.0, 1.74533))
                 target_pose = np.concatenate([target_xyz, target_quat])
                 

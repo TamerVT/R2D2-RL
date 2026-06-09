@@ -21,8 +21,9 @@ def compute_environment_aware_reward(
     # so the target doesn't shift with gripper orientation during exploration.
     distance_to_target = np.linalg.norm(current_eef_pos - fixed_target_grasp_pos)
 
-    # Gaussian At-Cube Intensity
-    at_cube_intensity = np.exp(-(distance_to_target / 0.04) ** 2)
+    # Gaussian At-Cube Intensity (Narrow: 5mm for grasping, Wide: 4cm for alignment)
+    intensity_narrow = np.exp(-(distance_to_target / 0.005) ** 2)
+    intensity_wide   = np.exp(-(distance_to_target / 0.04) ** 2)
 
     # 2. Straight Approach Tunnel & Pull (Gated by distance)
     p0 = init_eef_pos
@@ -38,7 +39,7 @@ def compute_environment_aware_reward(
     else:
         normal_deviation = np.linalg.norm(current_eef_pos - p0)
     
-    raw_reward_approach = -20.0 * distance_to_target - 100.0 * (np.clip(distance_to_target, 0.0, 0.15) ** 2)
+    raw_reward_approach = -150.0 * distance_to_target - 500.0 * (np.clip(distance_to_target, 0.0, 0.15) ** 2)
     
     # Clip normal_deviation to 0.25 to prevent quadratic explosion 
     # when the untrained network randomly flails the arm away from the table.
@@ -53,17 +54,17 @@ def compute_environment_aware_reward(
     
     # Keep approach variables active even when near the cube to maintain a strong positioning gradient
     bundled_approach = raw_reward_approach + raw_penalty_tunnel
-
-    # 3. Gripper Control (Exponentially Gated)
-    penalty_jaw_closed = -2.0 * (1.74533 - current_jaw_position) * (1.0 - at_cube_intensity)
-    reward_grasp = 2.0 * (1.74533 - current_jaw_position) * at_cube_intensity
-
-    # 4. Orientation & Alignment (Gated by at_cube_intensity)
-    reward_upright = 1.0 * np.dot(y_axis, [0, 0, -1]) * at_cube_intensity
+ 
+    # 3. Gripper Control (Exponentially Gated by narrow 5mm envelope)
+    penalty_jaw_closed = -2.0 * (1.74533 - current_jaw_position) * (1.0 - intensity_narrow)
+    reward_grasp = 20.0 * (1.74533 - current_jaw_position) * intensity_narrow
+ 
+    # 4. Orientation & Alignment (Ungated to prevent hover traps and maintain continuous gradient)
+    reward_upright = 1.0 * np.dot(y_axis, [0, 0, -1])
     
     dot_prod = np.clip(np.abs(np.sum(aligned_cube_quat * current_eef_quat)), 0.0, 1.0)
     theta_error = 2.0 * np.arccos(dot_prod)
-    reward_align = -1.0 * theta_error * at_cube_intensity
+    reward_align = -1.0 * theta_error
 
     # 5. Lift Constraints & Penalties
     z_delta = true_cube_pos[2] - cube_initial_pos[2]

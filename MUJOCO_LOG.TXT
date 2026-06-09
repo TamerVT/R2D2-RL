@@ -1,3 +1,6 @@
 Mon May 25 21:40:08 2026
 WARNING: Nan, Inf or huge value in CTRL at ACTUATOR 0. The simulation is unstable. Time = 0.0000.
 
+Fri Jun  5 05:17:51 2026
+WARNING: Linesearch objective is not convex
+

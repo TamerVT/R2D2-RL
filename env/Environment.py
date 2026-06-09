@@ -544,11 +544,39 @@ class Environment:
             mujoco.mj_jacSite(self.model, self.data, jac_translate, jac_rotate, site_id)
             
             # CRITICAL SLICE: Extract only the first 4 columns (robot1, robot2, robot3, robot4)
-            J = jac_translate[:, dof_start : dof_start + 4]
+            J_pos = jac_translate[:, dof_start : dof_start + 4]
+            J_rot = jac_rotate[:, dof_start : dof_start + 4]
             
-            # Solve the 3x4 system using Moore-Penrose pseudo-inverse
-            J_pseudo_inverse = J.T @ np.linalg.inv(J @ J.T + damping * np.eye(3))
-            delta_q = J_pseudo_inverse @ pos_error
+            # Upright regularization: pull local Y-axis towards [0, 0, -1]
+            site_xmat = self.data.site_xmat[site_id].reshape(3, 3)
+            y_eef = site_xmat[:, 1]
+            y_cross = np.array([
+                [0.0, -y_eef[2], y_eef[1]],
+                [y_eef[2], 0.0, -y_eef[0]],
+                [-y_eef[1], y_eef[0], 0.0]
+            ])
+            J_upright = -y_cross @ J_rot
+            upright_err = np.array([0.0, 0.0, -1.0]) - y_eef
+            upright_weight = 0.3
+            pos_weight = 1.0
+            
+            J_weighted = np.vstack([
+                J_pos * pos_weight,
+                J_upright * upright_weight
+            ])
+            weighted_deltas = np.concatenate([
+                pos_error * pos_weight,
+                upright_err * upright_weight
+            ])
+            
+            # Solve using Damped Least Squares
+            lhs = J_weighted.T @ J_weighted + damping * np.eye(4)
+            rhs = J_weighted.T @ weighted_deltas
+            
+            try:
+                delta_q = np.linalg.solve(lhs, rhs)
+            except np.linalg.LinAlgError:
+                delta_q = np.linalg.pinv(lhs) @ rhs
             
             # Update only the 4 active positioning joints
             current_q[:4] += delta_q
@@ -573,9 +601,9 @@ class Environment:
             self,
             target_pose,
             target_vel=None,
-            site_name="robotgripper",
-            max_iter=60,
-            tol=0.005,
+            site_name=site_name,
+            max_iter=max_iter,
+            tol=tol,
             control_dt=0.02,
         )
         return current_q, residual

@@ -29,8 +29,42 @@ class SymmetricCubeAligner:
 
     def get_closest_symmetry(self, q_target, q_eef):
         """Finds the cube symmetry mapping that minimizes the angular error 
-        relative to the current end-effector orientation.
+        relative to the upright version of the current end-effector orientation.
         """
+        # 1. Compute the upright projection of q_eef
+        r_eef = R.from_quat(q_eef)
+        mat_eef = r_eef.as_matrix()
+        
+        # The approach axis of the gripper is the Y-axis (column 1). We want it to point straight down.
+        y_upright = np.array([0.0, 0.0, -1.0])
+        
+        # Project the actual jaw axis (column 2) onto the horizontal plane
+        z_eef = mat_eef[:, 2]
+        z_proj = z_eef.copy()
+        z_proj[2] = 0.0
+        z_norm = np.linalg.norm(z_proj)
+        if z_norm > 1e-4:
+            z_upright = z_proj / z_norm
+        else:
+            # Fallback: project x_eef (column 0) onto the horizontal plane
+            x_eef = mat_eef[:, 0]
+            x_proj = x_eef.copy()
+            x_proj[2] = 0.0
+            x_norm = np.linalg.norm(x_proj)
+            if x_norm > 1e-4:
+                x_upright = x_proj / x_norm
+                z_upright = np.cross(np.array([0.0, 0.0, 1.0]), x_upright)
+            else:
+                z_upright = np.array([1.0, 0.0, 0.0])
+                
+        x_upright = np.cross(y_upright, z_upright)
+        
+        # Reconstruct rotation matrix for upright eef orientation
+        mat_upright = np.column_stack([x_upright, y_upright, z_upright])
+        r_upright = R.from_matrix(mat_upright)
+        q_upright = r_upright.as_quat()
+        
+        # 2. Find symmetry closest to q_upright
         r_target = R.from_quat(q_target)
         best_dot = -1.0
         best_quat = q_target
@@ -38,7 +72,7 @@ class SymmetricCubeAligner:
         for q_sym in self.sym_quats:
             r_candidate = r_target * R.from_quat(q_sym)
             q_candidate = r_candidate.as_quat()
-            dot_product = abs(np.sum(q_candidate * q_eef))
+            dot_product = abs(np.sum(q_candidate * q_upright))
             if dot_product > best_dot:
                 best_dot = dot_product
                 best_quat = q_candidate
@@ -49,87 +83,82 @@ class SymmetricCubeAligner:
 # 2. PPO NEURAL NETWORK ARCHITECTURES
 # =============================================================================
 class PPOActor(nn.Module):
-    def __init__(self, state_dim=7, action_dim=21, hidden_dim=512):
+    def __init__(self, state_dim=7, action_dim=7, hidden_dim=256):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(state_dim, hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU()
         )
         self.mu = nn.Linear(hidden_dim, action_dim)
-        # Trainable log standard deviation, initialized to log_std = -1.0 (std ≈ 0.37)
-        self.log_std = nn.Parameter(torch.ones(action_dim) * -1.0)
+        # Trainable log standard deviation, initialized to log_std = -0.5 (std ≈ 0.61)
+        self.log_std = nn.Parameter(torch.ones(action_dim) * -0.5)
 
     def preprocess_state(self, state):
         """Scale the translation components of the state vector to align feature magnitudes."""
         if isinstance(state, list):
             state = np.array(state)
-        if isinstance(state, np.ndarray):
-            if state.ndim == 2:
-                scaled = state.copy()
-                scaled[:, :3] *= 20.0
-                return scaled
+        if torch.is_tensor(state):
+            dim = state.shape[-1]
+            if dim == 13:
+                scale_arr = [20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 1.0]
+            elif dim == 7:
+                scale_arr = [20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 1.0]
             else:
-                scaled = state.copy()
-                scaled[:3] *= 20.0
-                return scaled
-        elif torch.is_tensor(state):
-            scale = torch.tensor([20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 1.0], dtype=state.dtype, device=state.device)
-            if state.ndim == 2:
-                return state * scale.unsqueeze(0)
+                return state
+            scale = torch.tensor(scale_arr, dtype=state.dtype, device=state.device)
+            return state * scale
+        else:
+            state = np.asarray(state)
+            dim = state.shape[-1]
+            if dim == 13:
+                scale_arr = [20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 1.0]
+            elif dim == 7:
+                scale_arr = [20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 1.0]
             else:
-                return state * scale
-        return state
+                return state
+            return state * np.array(scale_arr, dtype=state.dtype)
 
     def forward(self, state):
         state = self.preprocess_state(state)
         x = self.net(state)
-        mu = self.mu(x)
+        mu = torch.tanh(self.mu(x))
         # Broadcast standard deviations to match batch size
         std = self.log_std.exp().expand_as(mu)
         return mu, std
 
     def sample_action(self, state, evaluate=False):
         """Samples a stochastic action (or deterministic if evaluate=True) and returns
-
-        the action scaled in [-1, 1], its log-probability, and the raw pre-tanh sample.
+        the action clipped in [-1, 1], its log-probability, and the raw unclipped sample.
         """
         mu, std = self.forward(state)
         if evaluate:
-            action = torch.tanh(mu)
-            # Dummy logprob of 0, and pre-tanh raw action is simply mu
+            action = torch.clamp(mu, -1.0, 1.0)
             return action, torch.zeros(state.size(0), 1, device=state.device), mu
         else:
             dist = Normal(mu, std)
             x_t = dist.rsample()
-            action = torch.tanh(x_t)
-            # Log prob calculation with Jacobian correction for tanh mapping
-            log_prob = dist.log_prob(x_t) - torch.log(1 - action.pow(2) + 1e-6)
-            return action, log_prob.sum(dim=-1, keepdim=True), x_t
+            action = torch.clamp(x_t, -1.0, 1.0)
+            log_prob = dist.log_prob(x_t).sum(dim=-1, keepdim=True)
+            return action, log_prob, x_t
 
     def evaluate_actions(self, states, raw_actions):
-        """Evaluates a batch of states and corresponding raw actions (pre-tanh).
-
+        """Evaluates a batch of states and corresponding raw actions (unclipped).
         Returns the log-probabilities and policy distribution entropy.
         """
         mu, std = self.forward(states)
         dist = Normal(mu, std)
-        actions = torch.tanh(raw_actions)
-        log_prob = dist.log_prob(raw_actions) - torch.log(1 - actions.pow(2) + 1e-6)
-        entropy = dist.entropy()
-        return log_prob.sum(dim=-1, keepdim=True), entropy.sum(dim=-1, keepdim=True)
+        log_prob = dist.log_prob(raw_actions).sum(dim=-1, keepdim=True)
+        entropy = dist.entropy().sum(dim=-1, keepdim=True)
+        return log_prob, entropy
 
 
 class PPOCritic(nn.Module):
-    def __init__(self, state_dim=7, hidden_dim=512):
+    def __init__(self, state_dim=7, hidden_dim=256):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(state_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
@@ -140,22 +169,26 @@ class PPOCritic(nn.Module):
         """Scale the translation components of the state vector to align feature magnitudes."""
         if isinstance(state, list):
             state = np.array(state)
-        if isinstance(state, np.ndarray):
-            if state.ndim == 2:
-                scaled = state.copy()
-                scaled[:, :3] *= 20.0
-                return scaled
+        if torch.is_tensor(state):
+            dim = state.shape[-1]
+            if dim == 13:
+                scale_arr = [20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 1.0]
+            elif dim == 7:
+                scale_arr = [20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 1.0]
             else:
-                scaled = state.copy()
-                scaled[:3] *= 20.0
-                return scaled
-        elif torch.is_tensor(state):
-            scale = torch.tensor([20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 1.0], dtype=state.dtype, device=state.device)
-            if state.ndim == 2:
-                return state * scale.unsqueeze(0)
+                return state
+            scale = torch.tensor(scale_arr, dtype=state.dtype, device=state.device)
+            return state * scale
+        else:
+            state = np.asarray(state)
+            dim = state.shape[-1]
+            if dim == 13:
+                scale_arr = [20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 1.0]
+            elif dim == 7:
+                scale_arr = [20.0, 20.0, 20.0, 1.0, 1.0, 1.0, 1.0]
             else:
-                return state * scale
-        return state
+                return state
+            return state * np.array(scale_arr, dtype=state.dtype)
 
     def forward(self, state):
         state = self.preprocess_state(state)

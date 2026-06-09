@@ -22,7 +22,7 @@ if str(MODELS_DIR) not in sys.path:
 
 from env.Environment import Environment, NodeAlignedTrajectory
 from Models.PPO_networks import SymmetricCubeAligner, PPOActor
-from Models.PPO_train import get_geometric_state, scale_trajectory_action
+from Models.PPO_train import get_geometric_state, scale_trajectory_action, reconstruct_13d_state
 
 # Multiprocessing Worker Globals
 worker_env = None
@@ -69,6 +69,11 @@ def evaluate_episode_task(episode_seed):
     cube_xyz_ref = worker_env.data.xpos[cube_body_id].copy()
     cube_quat_ref = R.from_matrix(worker_env.data.xmat[cube_body_id].reshape(3, 3)).as_quat()
     
+    mj_quat = np.zeros(4)
+    mujoco.mju_mat2Quat(mj_quat, worker_env.data.site_xmat[worker_site_id].flatten())
+    eef_quat_scipy = np.array([mj_quat[1], mj_quat[2], mj_quat[3], mj_quat[0]])
+    aligned_cube_quat_ref = worker_aligner.get_closest_symmetry(cube_quat_ref, eef_quat_scipy)
+    
     current_state, _, _, _, _, _ = get_geometric_state(worker_env, worker_site_id, cube_body_id, worker_jaw_qpos_adr, worker_aligner)
     
     trajectory_steps = 3
@@ -94,11 +99,16 @@ def evaluate_episode_task(episode_seed):
                 
                 cube_xyz_ref = worker_env.data.xpos[cube_body_id].copy()
                 cube_quat_ref = R.from_matrix(worker_env.data.xmat[cube_body_id].reshape(3, 3)).as_quat()
+                
+                mj_quat = np.zeros(4)
+                mujoco.mju_mat2Quat(mj_quat, worker_env.data.site_xmat[worker_site_id].flatten())
+                eef_quat_scipy = np.array([mj_quat[1], mj_quat[2], mj_quat[3], mj_quat[0]])
+                aligned_cube_quat_ref = worker_aligner.get_closest_symmetry(cube_quat_ref, eef_quat_scipy)
         
         target = traj_manager.step(dt)
         rel_rotation = R.from_euler("xyz", target[3:6])
-        target_xyz = cube_xyz_ref - target[:3]
-        target_quat = (R.from_quat(cube_quat_ref) * rel_rotation.inv()).as_quat()
+        target_quat = (R.from_quat(aligned_cube_quat_ref) * rel_rotation.inv()).as_quat()
+        target_xyz = cube_xyz_ref - R.from_quat(target_quat).apply(target[:3])
         gripper_target = float(np.clip(target[6], 0.0, 1.74533))
         target_pose = np.concatenate([target_xyz, target_quat])
         

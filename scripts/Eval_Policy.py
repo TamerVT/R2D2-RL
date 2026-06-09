@@ -73,8 +73,9 @@ def get_geometric_state(env: Environment, site_id, cube_body_id, jaw_qpos_adr, c
     mujoco.mju_mat2Quat(mj_quat, eef_xmat.flatten())
     eef_quat_scipy = np.array([mj_quat[1], mj_quat[2], mj_quat[3], mj_quat[0]])
     
-    # 1. Compute relative translation vector
-    rel_xyz = cube_xyz - eef_xyz
+    # 1. Compute relative translation vector (rotated into local eef frame)
+    rel_xyz_world = cube_xyz - eef_xyz
+    rel_xyz = R.from_quat(eef_quat_scipy).inv().apply(rel_xyz_world)
     
     # 2. Extract closest symmetry and map relative Euler angles without affecting coordinates
     aligned_cube_quat = aligner.get_closest_symmetry(cube_quat_scipy, eef_quat_scipy)
