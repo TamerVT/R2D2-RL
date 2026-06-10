@@ -192,8 +192,8 @@ def ik_solver_6dof_method(
     # For a 5-DoF robot, these weights dictate how much you prioritize 
     # positional accuracy vs orientation alignment.
     pos_weight = 1.0
-    rot_weight = 0.5   # Activated tracking while keeping position primary
-    damping = 0.05     # Prevents matrix singularities at joint boundaries
+    rot_weight = 0.4   # Activated tracking while keeping position primary
+    damping = 0.1     # Prevents matrix singularities at joint boundaries
 
     # ------------------------------------------------------------------
     # 5. Optimization Loop

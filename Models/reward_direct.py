@@ -42,7 +42,7 @@ def get_closest_symmetry(q_cube, q_target):
 
 
 
-def get_local_target_error(cube_pos, aligned_cube_quat, eef_pos, eef_quat, half_side=0.01):
+def get_local_target_error(cube_pos, aligned_cube_quat, eef_pos, eef_quat, half_side=0.01, y_offset=-0.001):
     """
     Calculates the relative position and rotation error in the end-effector's frame.
     
@@ -50,12 +50,13 @@ def get_local_target_error(cube_pos, aligned_cube_quat, eef_pos, eef_quat, half_
         delta_pos_ee: (3,) np.ndarray [dx, dy, dz] in the end-effector frame.
         delta_euler_ee: (3,) np.ndarray [d_roll, d_pitch, d_yaw] in the end-effector frame.
     """
-    # 1. Project the local -z axis of the aligned cube into WCS
+    # 1. Project the local -z axis and y axis of the aligned cube into WCS
     r_aligned_cube = R.from_quat(aligned_cube_quat)
     local_z_in_wcs = r_aligned_cube.apply(np.array([0.0, 0.0, -1.0]))
+    local_y_in_wcs = r_aligned_cube.apply(np.array([0.0, 1.0, 0.0]))
     
-    # Move 0.01 (half_side) along that axis to get the target position in WCS
-    target_pos_wcs = cube_pos + (half_side * local_z_in_wcs)
+    # Move along those axes to get the target position in WCS
+    target_pos_wcs = cube_pos + (half_side * local_z_in_wcs) + (y_offset * local_y_in_wcs)
     
     # 2. Get the relative position delta in WCS
     delta_pos_wcs = target_pos_wcs - eef_pos
@@ -71,7 +72,38 @@ def get_local_target_error(cube_pos, aligned_cube_quat, eef_pos, eef_quat, half_
     
     return delta_pos_ee, delta_euler_ee
 
-
+def check_cube_contacts(env):
+    """
+    Checks if there are active contacts between any cube geom and either
+    the static fingertip or the moving jaw fingertip.
+    
+    Returns:
+        is_jaw_contact (bool): True if the moving jaw fingertip is touching a cube.
+        is_finger_contact (bool): True if the static fingertip is touching a cube.
+    """
+    import mujoco
+    
+    is_finger_contact = False
+    is_jaw_contact = False
+    
+    for i in range(env.data.ncon):
+        con = env.data.contact[i]
+        
+        g1_name = mujoco.mj_id2name(env.model, mujoco.mjtObj.mjOBJ_GEOM, con.geom1) or ""
+        g2_name = mujoco.mj_id2name(env.model, mujoco.mjtObj.mjOBJ_GEOM, con.geom2) or ""
+        
+        g1_is_cube = "cube" in g1_name.lower()
+        g2_is_cube = "cube" in g2_name.lower()
+        
+        if g1_is_cube or g2_is_cube:
+            other_geom_name = g2_name if g1_is_cube else g1_name
+            other_geom_name_lower = other_geom_name.lower()
+            if "static_fingertip" in other_geom_name_lower:
+                is_finger_contact = True
+            elif "moving_fingertip" in other_geom_name_lower:
+                is_jaw_contact = True
+                
+    return is_jaw_contact, is_finger_contact
 
 def compute_reward(
     env,
@@ -83,6 +115,7 @@ def compute_reward(
     cube_init_pos,
     cube_init_quat,
     time_elapsed,
+    old_jaw_pos = None
 ):
     """Simplified reward function for direct 7-D actions."""
     # 1. Orientation axes
@@ -124,21 +157,32 @@ def compute_reward(
     approach_sq = -10.0 * (dist_to_target) ** 2
 
     # Gripper Control
-    jaw_closed = -0.5 * (1.74533 - jaw_position) * (1.0 - intensity_wide)
-    grasp = 0.5 * (1.74533 - jaw_position) * intensity_wide
+    jaw_closed = -0.05 * (1.74533 - jaw_position) * (1.0 - intensity_wide)
+
+    # calculate the grasb reward as delta from old position, but then gate it with cube intensities
+    if old_jaw_pos is not None:
+        grasp_delta = old_jaw_pos - jaw_position
+        if grasp_delta < 0.0:
+            grasp_delta *= 3.0  # penalize opening more heavily than rewarding closing
+    else:
+        grasp_delta = 0.0
+    grasp = 0.5 * grasp_delta * intensity_wide
+    grasp += 5.0 * grasp_delta * intensity_narrow
+    grasp *= 8.0
     grasp += 5.0 * (1.74533 - jaw_position) * intensity_narrow
 
+    jaw_contact, finger_contact = check_cube_contacts(env)
     # Orientation components
-    upright = 0.2 * np.dot(finger_axis, [0.0, 0.0, -1.0])
+    upright = 0.02 * np.dot(finger_axis, [0.0, 0.0, -1.0])
 
-    align = -0.1 * np.linalg.norm(delta_euler_ee)
-    align *= 5.0 * intensity_wide # penalize misalignment once the ee gets closer to the cube
+    align = -2.0 * np.linalg.norm(delta_euler_ee)
+    align *= 0.5
 
     # Lift constraints & penalties
     z_delta = cube_pos[2] - cube_init_pos[2]
     intensity_lift = np.exp(-(max(0.0, z_delta) / 0.018) ** 2)
     cube_xy_distance = np.linalg.norm(cube_pos[:2] - cube_init_pos[:2])
-    cube_xy = -5.0 * max(0.0, cube_xy_distance - 0.01)
+    cube_xy = -5.0 * max(0.0, cube_xy_distance - 0.01)**2*(1.0 - intensity_lift)
 
     # Calculate cube tilt relative to initial orientation (in degrees)
     euler_angles = np.abs(
@@ -153,16 +197,20 @@ def compute_reward(
     success = 0.0
 
     if z_delta > 0.018:
-        lift = 20.0 * z_delta
+        lift += 20.0 * z_delta
 
     if z_delta > 0.05:
         success = 30.0
 
     # Global Penalties
-    actuator_torques = env.data.qfrc_actuator[:-1].copy()
-    force = -0.0005 * np.sum(np.square(actuator_torques))
+    actuator_forces = env.data.actuator_force.copy()
+    arm_forces = actuator_forces[:5]
+    jaw_force = actuator_forces[5]
+    # Penalize arm torques normally, but jaw torque only very slightly (5% of its squared value)
+    force = -0.0005 * (np.sum(np.square(arm_forces)) + 0.05 * np.square(jaw_force))
     time_pen = -0.005 * time_elapsed
 
+    grasp += 0.5 if jaw_contact and finger_contact and jaw_force < - 0.5 else 0.0
     total_reward = (
         approach + approach_sq + jaw_closed + grasp + upright + align +
         cube_xy + cube_roll + lift + success + force + time_pen

@@ -90,8 +90,11 @@ def compute_environment_aware_reward(
         sucess_reward += 250.0
 
     # 6. Global Penalties
-    actuator_torques = env.data.qfrc_actuator[:-1].copy()
-    penalty_force = -0.001 * np.sum(np.square(actuator_torques))
+    actuator_forces = env.data.actuator_force.copy()
+    arm_forces = actuator_forces[:5]
+    jaw_force = actuator_forces[5]
+    # Penalize arm torques normally, but jaw torque only very slightly (5% of its squared value)
+    penalty_force = -0.001 * (np.sum(np.square(arm_forces)) + 0.05 * np.square(jaw_force))
     penalty_time = -0.01 * time_elapsed
 
     total_reward = (

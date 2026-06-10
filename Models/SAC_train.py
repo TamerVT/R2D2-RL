@@ -81,8 +81,11 @@ def compute_time_optimized_multiphase_reward(
     reward_orientation = -0.1 * theta_error + 0.2*tilt_error
     
     # calculate actuator forces
-    actuator_torques = env.data.qfrc_actuator[:-1].copy()
-    penalty_force = -0.001 * np.sum(np.square(actuator_torques))
+    actuator_forces = env.data.actuator_force.copy()
+    arm_forces = actuator_forces[:5]
+    jaw_force = actuator_forces[5]
+    # Penalize arm torques normally, but jaw torque only very slightly (5% of its squared value)
+    penalty_force = -0.001 * (np.sum(np.square(arm_forces)) + 0.05 * np.square(jaw_force))
     
     reward_grasp = 2 * (1.74533 - current_jaw_position) * at_cube_intensity
     

@@ -34,8 +34,8 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # CONSTANTS & PHYSICAL DELTAS
 # =============================================================================
 MAX_TRANSLATION_DELTA = 0.005 # 5 mm per step
-MAX_ROTATION_DELTA = 0.05    # 0.05 rad (~2.9 degrees) per step
-NUM_SIM_CYCLES = 5           # 5 cycles * 0.04s = 0.2s of physics simulation
+MAX_ROTATION_DELTA = 0.05     # 0.05 rad (~2.9 degrees) per step
+NUM_SIM_CYCLES = 5            # 5 cycles * 0.04s = 0.2s of physics simulation
 
 # =============================================================================
 # OBSERVATION & STATE PROCESSING HELPERS
@@ -77,7 +77,7 @@ def execute_action(env, action_7d, eef_xyz, eef_quat, site_name):
     # 1. Scale action to physical deltas in local frame
     delta_xyz = action_7d[:3] * MAX_TRANSLATION_DELTA
     delta_euler = action_7d[3:6] * MAX_ROTATION_DELTA
-    gripper_target = (action_7d[6] + 1.0) / 2.0 * 1.74533
+    gripper_target = (action_7d[6] + 1.0) / 2.0 * 1.91986 - 0.17453
 
     # 2. Compute target pose in world frame by projecting local deltas
     current_rot = R.from_quat(eef_quat)
@@ -202,7 +202,7 @@ class PPOBuffer:
 # PPO AGENT
 # =============================================================================
 class PPOAgent:
-    def __init__(self, state_dim=7, action_dim=7, lr_actor=3e-4, lr_critic=3e-4, gamma=0.99, clip_eps=0.2, c_val=0.5, c_ent=0.001, target_kl=0.02):
+    def __init__(self, state_dim=7, action_dim=7, lr_actor=3e-4, lr_critic=3e-4, gamma=0.99, clip_eps=0.2, c_val=0.5, c_ent=0.0001, target_kl=0.02):
         self.gamma = gamma
         self.clip_eps = clip_eps
         self.c_val = c_val
@@ -346,6 +346,7 @@ def worker_process_fn(worker_id, action_queue, result_queue):
         )
 
         ik_failed = False
+        old_jaw = state_obs[-1]
         try:
             execute_action(env, action, eef_xyz, eef_quat, "robotgripper")
         except (np.linalg.LinAlgError, ValueError):
@@ -367,6 +368,7 @@ def worker_process_fn(worker_id, action_queue, result_queue):
             cube_init_pos=wstate["cube_init_pos"],
             cube_init_quat=wstate["cube_init_quat"],
             time_elapsed=wstate["sim_time"],
+            old_jaw_pos=old_jaw,
         )
 
         z_delta = next_cube_pos[2] - wstate["cube_init_pos"][2]
@@ -418,6 +420,7 @@ def run_validation(agent, env, site_id, jaw_qpos_adr, num_episodes=5):
         while sim_time < time_limit and not episode_done:
             action, _, _ = agent.select_action(state_obs, evaluate=True)
             
+            old_jaw = state_obs[-1]
             ik_failed = False
             try:
                 execute_action(env, action, eef_xyz, eef_quat, "robotgripper")
@@ -435,6 +438,7 @@ def run_validation(agent, env, site_id, jaw_qpos_adr, num_episodes=5):
                 cube_quat=cube_quat,
                 eef_pos=eef_xyz,
                 eef_quat=eef_quat,
+                old_jaw_pos=old_jaw,
                 jaw_position=state_obs[-1],
                 cube_init_pos=cube_init_pos,
                 cube_init_quat=cube_init_quat,
@@ -503,7 +507,7 @@ def print_reward_breakdown(iteration, iteration_episodes):
 # =============================================================================
 # CHECKPOINT & ROLLOUT RUNNERS
 # =============================================================================
-def load_checkpoint_if_exists(agent, checkpoint_dir):
+def load_checkpoint_if_exists(agent, checkpoint_dir, reset_critic=False, reset_entropy=False):
     """Loads latest actor/critic checkpoints and returns the starting episode number."""
     start_episode = 0
     actor_files = glob.glob(os.path.join(checkpoint_dir, "ppo_actor_*.pth"))
@@ -522,9 +526,21 @@ def load_checkpoint_if_exists(agent, checkpoint_dir):
             if os.path.exists(critic_path):
                 try:
                     agent.actor.load_state_dict(torch.load(filepath, map_location=device))
-                    agent.critic.load_state_dict(torch.load(critic_path, map_location=device))
+                    print(f"[Training] Loaded actor checkpoint {filepath}")
+                    
+                    if reset_critic:
+                        print(f"[Training] Soft Restart: Critic weights NOT loaded (critic reset to random initialization).")
+                    else:
+                        agent.critic.load_state_dict(torch.load(critic_path, map_location=device))
+                        print(f"[Training] Loaded critic checkpoint {critic_path}")
+                        
+                    if reset_entropy is not False:
+                        fill_val = reset_entropy if isinstance(reset_entropy, (int, float)) else -0.5
+                        agent.actor.log_std.data.fill_(fill_val)
+                        print(f"[Training] Soft Restart: Actor log_std reset to {fill_val} (std ~ {np.exp(fill_val):.3f}) for exploration control.")
+                        
                     start_episode = ep
-                    print(f"[Training] Resumed training from episode {start_episode} using PPO checkpoint {filepath}")
+                    print(f"[Training] Resumed training from episode {start_episode}")
                     break
                 except Exception as e:
                     print(f"[Training] Mismatch or error loading {filepath}: {e}")
@@ -595,7 +611,7 @@ def main_training_loop():
     checkpoint_dir = "./checkpoints_direct"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    start_episode = load_checkpoint_if_exists(agent, checkpoint_dir)
+    start_episode = load_checkpoint_if_exists(agent, checkpoint_dir, reset_critic=True, reset_entropy=-0.2)
     update_threshold = 2048
     best_success_rate = 0.0
     best_val_reward = -float('inf')

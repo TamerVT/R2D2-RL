@@ -21,6 +21,7 @@ import mujoco
 from env.Environment import Environment
 from Models.PPO_networks import SymmetricCubeAligner, PPOActor
 from Models.PPO_direct_train import get_geometric_state, execute_action
+from Models.reward_direct import check_cube_contacts
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -70,27 +71,27 @@ def main():
     
     num_eval_episodes = 10
     dt = 0.2  # direct action step covers 0.2s of physics (5 cycles * 0.04s)
-    
     for episode in range(num_eval_episodes):
         print(f"\n=== Commencing PPO Showcase Episode {episode + 1} ===")
-        
-        try:
-            env.reset_scene(randomize=["lights", "cubes"])
-            color = np.random.choice(env.colors)
-            print(f"Cube Color: {color}")
-            cube_body_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, color + "_cube_body")
-            env.find_xy(color)
-            
-            env.robot_set(env.after_scan, -1)
-            env.simulate_scene(env.after_scan, -1, num_cycles=1)
-            env.setclose_to_cube(radius=0.03, gripper_action=1.74533)
-        except Exception as e:
-            print(f"Failed to setup initial state: {e}")
-            continue
-            
-        state_obs, cube_init_pos, _, eef_xyz, eef_quat, _ = get_geometric_state(
-            env, site_id, cube_body_id, jaw_qpos_adr
-        )
+        while True:
+            try:
+                env.reset_scene(randomize=["lights", "cubes"])
+                color = np.random.choice(env.colors)
+                print(f"Cube Color: {color}")
+                cube_body_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, color + "_cube_body")
+                env.find_xy(color)
+                
+                env.robot_set(env.after_scan, -1)
+                env.simulate_scene(env.after_scan, -1, num_cycles=1)
+                env.setclose_to_cube(radius=0.03, gripper_action=1.74533)
+                
+                state_obs, cube_init_pos, _, eef_xyz, eef_quat, _ = get_geometric_state(
+                    env, site_id, cube_body_id, jaw_qpos_adr
+                )
+                break
+            except Exception as e:
+                print(f"Failed to setup initial state (retrying): {e}")
+                continue
         init_z = cube_init_pos[2]
         
         sim_time = 0.0
@@ -128,6 +129,13 @@ def main():
             state_obs, cube_pos, _, eef_xyz, eef_quat, _ = get_geometric_state(
                 env, site_id, cube_body_id, jaw_qpos_adr
             )
+            
+            # Check contacts
+            jaw_contact, finger_contact = check_cube_contacts(env)
+            if jaw_contact and finger_contact:
+                print(f"[Contact] Active pinch contact detected at {sim_time:.2f}s")
+            elif jaw_contact or finger_contact:
+                print(f"[Contact] Single finger contact detected (jaw: {jaw_contact}, finger: {finger_contact}) at {sim_time:.2f}s")
             
             # Check success condition
             if cube_pos[2] - init_z > 0.05:

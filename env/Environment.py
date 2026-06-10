@@ -250,85 +250,33 @@ class Environment:
 
 
     def getclose_to_cube(self, radius=0.03, gripper_action=-1.0):
-        """Finds the optimal pre-grasp pose on a 5cm upper hemisphere around the cube,
+        """Places the gripper close to the cube directly from above, pointing straight down,
         holding the wrist roll axis completely frozen to optimize pure 3D positioning.
         """
         if self.cubexy is None:
             raise ValueError("Cannot approach cube; self.cubexy is None. Run find_xy first.")
 
         cube_center = np.array([self.cubexy[0], self.cubexy[1], 0.01], dtype=np.float32)
-        
         gripper_site_name = "robotgripper" 
         site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, gripper_site_name)
 
-        best_joint_angles = None
-        min_cost = float('inf')
-        
-        try:
-            jaw_qpos_adr = self.model.joint("robot6").qposadr[0]
-            start = jaw_qpos_adr - 5
-        except Exception:
-            start = 42
-        
-        original_qpos = self.data.qpos.copy()
-        current_joints = original_qpos[start : start + 5].copy()
+        # Place directly above the cube
+        target_pos = cube_center + np.array([0.0, 0.0, radius], dtype=np.float32)
 
-        # Define grid search angles across the upper hemisphere dome
-        azimuth_samples = np.linspace(0, 2 * np.pi, 16)
-        elevation_samples = np.linspace(0.4, np.pi / 2, 5)
+        candidate_joints, spatial_error = self.ik_solver_4dof_locked_roll(
+            target_pos, 
+            site_name=gripper_site_name
+        )
 
-        # print("[Approach Optimization] Running 4-DoF search with locked roll axis...")
+        if spatial_error > 0.015:
+            raise RuntimeError(f"Approach Optimization failed: Target position {target_pos} is unreachable (error: {spatial_error:.4f}).")
 
-        for theta in azimuth_samples:
-            for phi in elevation_samples:
-                # Calculate the 3D target coordinate on the 5cm shell
-                dx = radius * np.cos(theta) * np.sin(phi)
-                dy = radius * np.sin(theta) * np.sin(phi)
-                dz = radius * np.cos(phi)
-                candidate_pos = cube_center + np.array([dx, dy, dz], dtype=np.float32)
-                
-                try:
-                    self.data.qpos[:] = original_qpos
-                    mujoco.mj_forward(self.model, self.data)
-
-                    # Solve positioning using only the legal 4-DoF chain
-                    candidate_joints, spatial_error = self.ik_solver_4dof_locked_roll(
-                        candidate_pos, 
-                        site_name=gripper_site_name
-                    )
-
-                    # Filter unfeasible positions that the arm physically can't stretch to reach
-                    if spatial_error > 0.015:
-                        continue
-
-                    # Selection Cost: Prioritize minimal joint travel from current posture
-                    joint_delta = np.sum(np.abs(candidate_joints - current_joints))
-                    total_cost = (spatial_error * 100.0) + joint_delta
-                    
-                    if total_cost < min_cost:
-                        min_cost = total_cost
-                        best_joint_angles = candidate_joints.copy()
-                        
-                except (np.linalg.LinAlgError, ValueError):
-                    continue
-
-        self.data.qpos[:] = original_qpos
-        mujoco.mj_forward(self.model, self.data)
-
-        if best_joint_angles is None:
-            raise RuntimeError("Approach Optimization failed: No valid 4-DoF positions reached the hemisphere.")
-
-        # print(f"[Approach Optimization] Target posture verified! Minimal Cost: {min_cost:.4f}")
-        # print(f"Executing Configuration: {best_joint_angles}")
-        
         # Deploy targets to tracking loop
-        self.robot_get(best_joint_angles, gripper_action)
+        self.robot_get(candidate_joints, gripper_action)
         for _ in range(20):
-            self.simulate_scene(best_joint_angles, gripper_action)
+            self.simulate_scene(candidate_joints, gripper_action)
             
         final_xyz = self.data.site_xpos[site_id].copy()
-        # print(f"[Approach Success] Gripper deployed to position: {final_xyz}")
-        
         return final_xyz
         
     def robot_get(self, target_joint_angles, gripper_action, num_steps = None):
@@ -421,76 +369,29 @@ class Environment:
             self.viewer.sync()
 
     def setclose_to_cube(self, radius=0.03, gripper_action=1.74533):
-        """Finds the optimal pre-grasp pose on an upper hemisphere around the cube 
-        using a pure kinematic search, then teleports the robot there instantly.
+        """Places the gripper close to the cube directly from above, pointing straight down,
+        then teleports the robot there instantly.
         """
         if self.cubexy is None:
             raise ValueError("Cannot approach cube; self.cubexy is None. Run find_xy first.")
 
         cube_center = np.array([self.cubexy[0], self.cubexy[1], 0.01], dtype=np.float32)
-        
         gripper_site_name = "robotgripper" 
         site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, gripper_site_name)
 
-        best_joint_angles = None
-        min_cost = float('inf')
-        
-        try:
-            jaw_qpos_adr = self.model.joint("robot6").qposadr[0]
-            start = jaw_qpos_adr - 5
-        except Exception:
-            start = 42
-        
-        original_qpos = self.data.qpos.copy()
-        current_joints = original_qpos[start : start + 5].copy()
+        # Place directly above the cube
+        target_pos = cube_center + np.array([0.0, 0.0, radius], dtype=np.float32)
 
-        # Define grid search angles across the upper hemisphere dome
-        azimuth_samples = np.linspace(0, 2 * np.pi, 16)
-        elevation_samples = np.linspace(0.4, np.pi / 2, 5)
+        candidate_joints, spatial_error = self.ik_solver_4dof_locked_roll(
+            target_pos, 
+            site_name=gripper_site_name
+        )
 
-        # print("[Approach Optimization] Running kinematic search for instant placement...")
+        if spatial_error > 0.015:
+            raise RuntimeError(f"Approach Optimization failed: Target position {target_pos} is unreachable (error: {spatial_error:.4f}).")
 
-        for theta in azimuth_samples:
-            for phi in elevation_samples:
-                dx = radius * np.cos(theta) * np.sin(phi)
-                dy = radius * np.sin(theta) * np.sin(phi)
-                dz = radius * np.cos(phi)
-                candidate_pos = cube_center + np.array([dx, dy, dz], dtype=np.float32)
-                
-                try:
-                    self.data.qpos[:] = original_qpos
-                    mujoco.mj_forward(self.model, self.data)
-
-                    # Solve positioning using only the legal 4-DoF chain
-                    candidate_joints, spatial_error = self.ik_solver_4dof_locked_roll(
-                        candidate_pos, 
-                        site_name=gripper_site_name
-                    )
-
-                    if spatial_error > 0.015:
-                        continue
-
-                    # Selection Cost: Prioritize minimal joint travel from current posture
-                    joint_delta = np.sum(np.abs(candidate_joints - current_joints))
-                    total_cost = (spatial_error * 100.0) + joint_delta
-                    
-                    if total_cost < min_cost:
-                        min_cost = total_cost
-                        best_joint_angles = candidate_joints.copy()
-                        
-                except (np.linalg.LinAlgError, ValueError):
-                    continue
-
-        self.data.qpos[:] = original_qpos
-        mujoco.mj_forward(self.model, self.data)
-
-        if best_joint_angles is None:
-            raise RuntimeError("Approach Optimization failed: No valid positions found.")
-
-        # print(f"[Approach Optimization] Target posture verified! Minimal Cost: {min_cost:.4f}")
-        
         # Teleport instantly via our new method instead of running simulation steps
-        self.robot_set(best_joint_angles, gripper_action)
+        self.robot_set(candidate_joints, gripper_action)
             
         final_xyz = self.data.site_xpos[site_id].copy()
         # print(f"[Approach Success] Gripper instantly set to position: {final_xyz}")
@@ -837,14 +738,64 @@ class NodeAlignedTrajectory:
 
 
 if __name__ == "__main__":
-    env = Environment(render_scene=True, render_roboteye=False)
-    site_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_SITE, "robotgripper")
-    eef_xmat = env.data.site_xmat[site_id].reshape(3, 3)
-
-    x_axis_world = eef_xmat[:, 0]  # Local X projected into world coordinates
-    y_axis_world = eef_xmat[:, 1]  # Local Y projected into world coordinates
-    z_axis_world = eef_xmat[:, 2]  # Local Z projected into world coordinates
+    import time
     
-    input("Press enter to stop")
+    env = Environment(render_scene=True, render_roboteye=False)
+    
+    if env.viewer is None:
+        print("Viewer failed to launch. Exiting.")
+        sys.exit(1)
+        
+    try:
+        jaw_qpos_adr = env.model.joint("robot6").qposadr[0]
+        start_idx = jaw_qpos_adr - 5
+    except Exception:
+        start_idx = 42
+
+    print("Starting interactive GUI control loop.")
+    print("Hold Ctrl + Left Click/Right Click to drag the robot or cube in the viewer.")
+    print("Use the 'Actuators' panel in the GUI to control joint position sliders.")
+    print("Press Ctrl+C in the terminal to exit.")
+
+    try:
+        # 1. Reset scene and randomize lights/cubes once at start
+        print("\n--- Resetting Scene & Teleporting Robot to a Random Cube ---")
+        while True:
+            env.reset_scene(randomize=["cubes"])
+            color = np.random.choice(env.colors)
+            print(f"Target Cube Color: {color}")
+            env.find_xy(color)
+            try:
+                env.robot_set(env.after_scan, -1)
+                env.simulate_scene(env.after_scan, -1, num_cycles=1)
+                env.setclose_to_cube(radius=0.03, gripper_action=1.74533)
+                break
+            except RuntimeError as e:
+                print(f"Approach placement failed: {e}. Retrying reset...")
+                continue
+                
+        # 2. Initialize actuator control targets to the current teleported state
+        # so the robot holds its position and the GUI sliders match the robot's state
+        env.data.ctrl[:5] = env.data.qpos[start_idx : start_idx + 5]
+        env.data.ctrl[5] = 1.74533 # fully open gripper
+        
+        # 3. Run physics loop indefinitely at 50 Hz visual sync
+        update_hz = 50
+        substeps_per_update = int((1.0 / update_hz) / env.model.opt.timestep) # 25 substeps
+        sleep_time = 1.0 / update_hz # 0.02s
+        
+        while env.viewer.is_running():
+            # Step physics substeps
+            for _ in range(substeps_per_update):
+                mujoco.mj_step(env.model, env.data)
+            
+            # Sync viewer
+            env.viewer.sync()
+            
+            # Control loop speed to match real-time
+            time.sleep(sleep_time)
+                
+    except KeyboardInterrupt:
+        print("\nInteractive loop stopped by user.")
 
     

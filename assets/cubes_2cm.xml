@@ -13,8 +13,10 @@
         size="0.01 0.01 0.01"
         rgba="0.05 0.33 0.74 1"
         name="blue_cube_geom"
-        friction="1 0.3 0.1"
-        density="500"
+        friction="0.5 0.01 0.001"
+        mass="0.05"
+        solref="0.001 1"
+        solimp="0.0 0.99 0.0005"
         group="1"
       />
     </body>
@@ -27,8 +29,10 @@
         size="0.01 0.01 0.01"
         rgba="0 0.984 0.373 1"
         name="green_cube_geom"
-        friction="1 0.3 0.1"
-        density="500"
+        friction="0.5 0.01 0.001"
+        mass="0.05"
+        solref="0.001 1"
+        solimp="0.0 0.99 0.0005"
         group="1"
       />
     </body>
@@ -41,8 +45,10 @@
         size="0.01 0.01 0.01"
         rgba="1 0.52 0.39 1"
         name="orange_cube_geom"
-        friction="1 0.3 0.1"
-        density="500"
+        friction="0.5 0.01 0.001"
+        mass="0.05"
+        solref="0.001 1"
+        solimp="0.0 0.99 0.0005"
         group="1"
       />
       </body>
@@ -55,8 +61,10 @@
         size="0.01 0.01 0.01"
         rgba="0.45 0.31 0.58 1"
         name="purple_cube_geom"
-        friction="1 0.3 0.1"
-        density="500"
+        friction="0.5 0.01 0.001"
+        mass="0.05"
+        solref="0.001 1"
+        solimp="0.0 0.99 0.0005"
         group="1"
       />
     </body>
@@ -69,8 +77,10 @@
         size="0.01 0.01 0.01"
         rgba="0.98 0.33 0.31 1"
         name="red_cube_geom"
-        friction="1 0.3 0.1"
-        density="500"
+        friction="0.5 0.01 0.001"
+        mass="0.05"
+        solref="0.001 1"
+        solimp="0.0 0.99 0.0005"
         group="1"
       />
     </body>
@@ -83,8 +93,10 @@
         size="0.01 0.01 0.01"
         rgba="1 0.88 0.45 1"
         name="yellow_cube_geom"
-        friction="1 0.3 0.1"
-        density="500"
+        friction="0.5 0.01 0.001"
+        mass="0.05"
+        solref="0.001 1"
+        solimp="0.0 0.99 0.0005"
         group="1"
       />
     </body>
