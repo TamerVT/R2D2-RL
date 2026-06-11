@@ -93,7 +93,7 @@ class PPOActor(nn.Module):
         )
         self.mu = nn.Linear(hidden_dim, action_dim)
         # Trainable log standard deviation, initialized to log_std = -0.5 (std ≈ 0.61)
-        self.log_std = nn.Parameter(torch.ones(action_dim) * -0.5)
+        self.log_std = nn.Parameter(torch.ones(action_dim) * -1.2)
 
     def preprocess_state(self, state):
         """Scale the translation components of the state vector to align feature magnitudes."""

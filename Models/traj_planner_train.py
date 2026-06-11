@@ -49,10 +49,10 @@ from reward import compute_environment_aware_reward
 # STATE EXTRACTION
 # =============================================================================
 def get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr, aligner):
-    """Compiles a 7-D relative state: [rel_xyz(3), rel_euler(3), jaw_pos(1)].
+    """Compiles a 7-D relative state: [rel_xyz(3), rel_rotvec(3), jaw_pos(1)].
 
     The cube quaternion is first aligned to the closest cubic symmetry of the
-    end-effector orientation so that the Euler deltas are always minimal.
+    end-effector orientation so that the rotation vector deltas are always minimal.
     """
     mujoco.mj_forward(env.model, env.data)
     cube_xyz = env.data.xpos[cube_body_id].copy()
@@ -68,10 +68,10 @@ def get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr, aligner):
     rel_xyz = cube_xyz - eef_xyz
     aligned_cube_quat = aligner.get_closest_symmetry(cube_quat_scipy, eef_quat_scipy)
     rel_rotation = R.from_quat(eef_quat_scipy).inv() * R.from_quat(aligned_cube_quat)
-    rel_euler = rel_rotation.as_euler("xyz")
+    rel_rotvec = rel_rotation.as_rotvec()
 
     current_jaw_pos = env.data.qpos[jaw_qpos_adr]
-    state = np.concatenate([rel_xyz, rel_euler, [current_jaw_pos]])
+    state = np.concatenate([rel_xyz, rel_rotvec, [current_jaw_pos]])
     return state, cube_xyz, cube_quat_scipy, eef_xyz, eef_quat_scipy, aligned_cube_quat
 
 
@@ -128,7 +128,7 @@ def simulate_trajectory_segment(env, traj_manager, site_id, site_name,
         target = traj_manager.step(dt)
 
         # Reconstruct absolute target using the segment-start cube pose
-        rel_rotation = R.from_euler("xyz", target[3:6])
+        rel_rotation = R.from_rotvec(target[3:6])
         target_xyz = cube_xyz_ref - target[:3]
         target_quat = (R.from_quat(cube_quat_ref) * rel_rotation.inv()).as_quat()
         gripper_target = float(np.clip(target[6], 0.0, 1.74533))

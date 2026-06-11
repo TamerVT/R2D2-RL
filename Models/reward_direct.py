@@ -48,7 +48,7 @@ def get_local_target_error(cube_pos, aligned_cube_quat, eef_pos, eef_quat, half_
     
     Returns:
         delta_pos_ee: (3,) np.ndarray [dx, dy, dz] in the end-effector frame.
-        delta_euler_ee: (3,) np.ndarray [d_roll, d_pitch, d_yaw] in the end-effector frame.
+        delta_rotvec_ee: (3,) np.ndarray [rx, ry, rz] in the end-effector frame.
     """
     # 1. Project the local -z axis and y axis of the aligned cube into WCS
     r_aligned_cube = R.from_quat(aligned_cube_quat)
@@ -68,9 +68,9 @@ def get_local_target_error(cube_pos, aligned_cube_quat, eef_pos, eef_quat, half_
     # 4. Get the orientation difference in the End Effector's local frame
     r_eef = R.from_quat(eef_quat)
     rel_rot = r_eef.inv() * r_aligned_cube
-    delta_euler_ee = rel_rot.as_euler('xyz')
+    delta_rotvec_ee = rel_rot.as_rotvec()
     
-    return delta_pos_ee, delta_euler_ee
+    return delta_pos_ee, delta_rotvec_ee
 
 def check_cube_contacts(env):
     """
@@ -115,7 +115,8 @@ def compute_reward(
     cube_init_pos,
     cube_init_quat,
     time_elapsed,
-    old_jaw_pos = None
+    old_jaw_pos = None,
+    ik_residual = None
 ):
     """Simplified reward function for direct 7-D actions."""
     # 1. Orientation axes
@@ -138,7 +139,7 @@ def compute_reward(
     # Align the cube's reference frame:
     aligned_cube_quat = get_closest_symmetry(cube_quat, eef_quat)
     # compute the deltas in the end effector frame 
-    delta_pos_ee, delta_euler_ee = get_local_target_error(
+    delta_pos_ee, delta_rotvec_ee = get_local_target_error(
         cube_pos, aligned_cube_quat, 
         eef_pos, eef_quat, half_side=0.01
     )
@@ -157,9 +158,9 @@ def compute_reward(
     approach_sq = -10.0 * (dist_to_target) ** 2
 
     # Gripper Control
-    jaw_closed = -0.05 * (1.74533 - jaw_position) * (1.0 - intensity_wide)
+    jaw_closed = -0.02 * (1.74533 - jaw_position) * (1.0 - intensity_wide)
 
-    # calculate the grasb reward as delta from old position, but then gate it with cube intensities
+    # calculate the grasp reward as delta from old position, but then gate it with cube intensities
     if old_jaw_pos is not None:
         grasp_delta = old_jaw_pos - jaw_position
         if grasp_delta < 0.0:
@@ -175,12 +176,14 @@ def compute_reward(
     # Orientation components
     upright = 0.02 * np.dot(finger_axis, [0.0, 0.0, -1.0])
 
-    align = -2.0 * np.linalg.norm(delta_euler_ee)
-    align *= 0.5
+    align = -2.0 * np.linalg.norm(delta_rotvec_ee)
+    align *= 0.08
 
     # Lift constraints & penalties
     z_delta = cube_pos[2] - cube_init_pos[2]
-    intensity_lift = np.exp(-(max(0.0, z_delta) / 0.018) ** 2)
+    if z_delta < 0.0:
+        z_delta *= 3.0
+    intensity_lift = np.exp(-(z_delta / 0.018) ** 2)
     cube_xy_distance = np.linalg.norm(cube_pos[:2] - cube_init_pos[:2])
     cube_xy = -5.0 * max(0.0, cube_xy_distance - 0.01)**2*(1.0 - intensity_lift)
 
@@ -197,23 +200,43 @@ def compute_reward(
     success = 0.0
 
     if z_delta > 0.018:
-        lift += 20.0 * z_delta
-
+        lift += 2.0 * z_delta
     if z_delta > 0.05:
-        success = 30.0
+        success += 250.0
 
     # Global Penalties
     actuator_forces = env.data.actuator_force.copy()
     arm_forces = actuator_forces[:5]
     jaw_force = actuator_forces[5]
-    # Penalize arm torques normally, but jaw torque only very slightly (5% of its squared value)
-    force = -0.0005 * (np.sum(np.square(arm_forces)) + 0.05 * np.square(jaw_force))
-    time_pen = -0.005 * time_elapsed
+    # Penalize arm torques normally, but jaw torque only very slightly
+    penalty_force = -0.001 * (np.sum(np.square(arm_forces)) + 0.05 * np.square(jaw_force))
+    penalty_time = -0.01 * time_elapsed
+
+    # Unreachable state penalty (Action Tracking Penalty)
+    action_penalty = 0.0
+    if ik_residual is not None:
+        trans_error = ik_residual.get("position_error_m", 0.0)
+        rot_error = ik_residual.get("rotation_error_rad", 0.0)
+        
+        # Only penalize gross unreachable states (e.g. outside workspace)
+        # The 5-DOF arm cannot perfectly track arbitrary 6D poses, so small IK residuals are guaranteed.
+        # We add a deadzone so we don't punish the network for the arm's kinematic deficiency.
+        if trans_error > 0.01:
+            action_penalty -= 50.0 * (trans_error - 0.01)
+        if rot_error > 0.2:
+            action_penalty -= 5.0 * (rot_error - 0.2)
 
     grasp += 0.5 if jaw_contact and finger_contact and jaw_force < - 0.5 else 0.0
     total_reward = (
-        approach + approach_sq + jaw_closed + grasp + upright + align +
-        cube_xy + cube_roll + lift + success + force + time_pen
+        approach + approach_sq +
+        jaw_closed +
+        grasp +
+        upright +
+        align +
+        lift + success +
+        cube_xy + cube_roll +
+        penalty_time + penalty_force +
+        action_penalty
     )
 
     components = {
@@ -225,9 +248,9 @@ def compute_reward(
         "cube_xy": cube_xy,
         "cube_roll": cube_roll,
         "lift": lift,
-        "force": force,
-        "time": time_pen,
+        "force": penalty_force,
+        "time": penalty_time,
         "success": success,
+        "action_penalty": action_penalty
     }
-
     return total_reward, components

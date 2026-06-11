@@ -64,19 +64,19 @@ def get_geometric_state(env, site_id, cube_body_id, jaw_qpos_adr):
     aligned_cube_quat = get_closest_symmetry(cube_quat_scipy, eef_quat_scipy)
     
     # Calculate local target errors in the EE frame
-    delta_pos_ee, delta_euler_ee = get_local_target_error(
+    delta_pos_ee, delta_rotvec_ee = get_local_target_error(
         cube_xyz, aligned_cube_quat, eef_xyz, eef_quat_scipy, half_side=0.01
     )
 
     current_jaw_pos = env.data.qpos[jaw_qpos_adr]
-    state = np.concatenate([delta_pos_ee, delta_euler_ee, [current_jaw_pos]])
+    state = np.concatenate([delta_pos_ee, delta_rotvec_ee, [current_jaw_pos]])
     return state, cube_xyz, cube_quat_scipy, eef_xyz, eef_quat_scipy, aligned_cube_quat
 
 def execute_action(env, action_7d, eef_xyz, eef_quat, site_name):
     """Convert 7-D local network action to world-frame IK target and simulate 0.2s of physics."""
     # 1. Scale action to physical deltas in local frame
     delta_xyz = action_7d[:3] * MAX_TRANSLATION_DELTA
-    delta_euler = action_7d[3:6] * MAX_ROTATION_DELTA
+    delta_rotvec = action_7d[3:6] * MAX_ROTATION_DELTA
     gripper_target = (action_7d[6] + 1.0) / 2.0 * 1.91986 - 0.17453
 
     # 2. Compute target pose in world frame by projecting local deltas
@@ -87,17 +87,17 @@ def execute_action(env, action_7d, eef_xyz, eef_quat, site_name):
     target_xyz = eef_xyz + delta_xyz_world
     
     # Apply local rotation delta (intrinsic rotation)
-    delta_rot = R.from_euler('xyz', delta_euler)
+    delta_rot = R.from_rotvec(delta_rotvec)
     target_quat = (current_rot * delta_rot).as_quat()
 
     target_pose = np.concatenate([target_xyz, target_quat])
 
     # 3. Solve IK (returns 5 joint angles)
-    target_joints, _ = env.ik_solver_6dof(target_pose, site_name=site_name, tol=0.0001)
+    target_joints, residual = env.ik_solver_6dof(target_pose, site_name=site_name, tol=0.0001)
 
     # 4. Simulate 5 PID cycles (5 * 0.04s = 0.2s of physics)
     env.simulate_scene(target_joints, gripper_target, num_cycles=NUM_SIM_CYCLES)
-    return gripper_target
+    return gripper_target, residual
 
 def init_worker_episode(env, site_id, jaw_qpos_adr):
     """Resets environment and places gripper close to the cube."""
@@ -128,7 +128,7 @@ def init_worker_episode(env, site_id, jaw_qpos_adr):
         "episode_components": {
             "approach": [], "jaw_closed": [], "grasp": [], "upright": [],
             "align": [], "cube_xy": [], "cube_roll": [], "lift": [],
-            "force": [], "time": [], "success": [],
+            "force": [], "time": [], "success": [], "action_penalty": [],
         },
     }
     return state, wstate
@@ -140,7 +140,7 @@ class PPOBuffer:
     def __init__(self):
         self.clear()
 
-    def push(self, state, action, raw_action, log_prob, reward, next_state, done):
+    def push(self, state, action, raw_action, log_prob, reward, next_state, done, timeout=False):
         self.states.append(state)
         self.actions.append(action)
         self.raw_actions.append(raw_action)
@@ -148,6 +148,7 @@ class PPOBuffer:
         self.rewards.append(reward)
         self.next_states.append(next_state)
         self.dones.append(done)
+        self.timeouts.append(timeout)
 
     def clear(self):
         self.states = []
@@ -157,6 +158,7 @@ class PPOBuffer:
         self.rewards = []
         self.next_states = []
         self.dones = []
+        self.timeouts = []
 
     def __len__(self):
         return len(self.states)
@@ -169,6 +171,7 @@ class PPOBuffer:
         rewards_t = torch.FloatTensor(np.array(self.rewards)).unsqueeze(1).to(device)
         next_states_t = torch.FloatTensor(np.array(self.next_states)).to(device)
         dones_t = torch.FloatTensor(np.array(self.dones)).unsqueeze(1).to(device)
+        timeouts_t = torch.FloatTensor(np.array(self.timeouts)).unsqueeze(1).to(device)
 
         with torch.no_grad():
             values_t = critic(states_t)
@@ -180,15 +183,19 @@ class PPOBuffer:
             
             rewards_reshaped = rewards_t.view(S, num_workers, 1)
             dones_reshaped = dones_t.view(S, num_workers, 1)
+            timeouts_reshaped = timeouts_t.view(S, num_workers, 1)
             values_reshaped = values_t.view(S, num_workers, 1)
             next_values_reshaped = next_values_t.view(S, num_workers, 1)
             
-            delta = rewards_reshaped + gamma * next_values_reshaped * (1.0 - dones_reshaped) - values_reshaped
+            # Bootstrap mask: 0 if it's a true termination (done and not timeout), 1 otherwise
+            bootstrap_mask = 1.0 - (dones_reshaped * (1.0 - timeouts_reshaped))
+            
+            delta = rewards_reshaped + gamma * next_values_reshaped * bootstrap_mask - values_reshaped
             
             advantage_reshaped = torch.zeros_like(delta)
             gae = torch.zeros(num_workers, 1).to(device)
             for t in reversed(range(S)):
-                mask = 1.0 - dones_reshaped[t]
+                mask = bootstrap_mask[t]
                 gae = delta[t] + gamma * lam * mask * gae
                 advantage_reshaped[t] = gae
                 
@@ -202,7 +209,10 @@ class PPOBuffer:
 # PPO AGENT
 # =============================================================================
 class PPOAgent:
-    def __init__(self, state_dim=7, action_dim=7, lr_actor=3e-4, lr_critic=3e-4, gamma=0.99, clip_eps=0.2, c_val=0.5, c_ent=0.0001, target_kl=0.02):
+    def __init__(self, state_dim=7, action_dim=7, 
+                lr_actor=3e-4, lr_critic=1e-3, 
+                gamma=0.99, clip_eps=0.2, 
+                c_val=0.5, c_ent=0.0001, target_kl=0.02):
         self.gamma = gamma
         self.clip_eps = clip_eps
         self.c_val = c_val
@@ -238,7 +248,7 @@ class PPOAgent:
         kl_per_sample = kl_per_dim.sum(dim=-1)
         return kl_per_sample.mean()
 
-    def adjust_learning_rate(self, kl, current_lr, min_lr=1e-6, max_lr=3e-4):
+    def adjust_learning_rate(self, kl, current_lr, min_lr=1e-6, max_lr=6e-4):
         new_lr = current_lr
         if kl > self.target_kl * 2.0:
             new_lr = max(current_lr / 1.5, min_lr)
@@ -257,15 +267,18 @@ class PPOAgent:
 
         with torch.no_grad():
             old_mu, old_std = self.actor(states)
+            
+        actor_stopped = False
         
         for epoch in range(K_epochs):
-            if epoch > 0:
+            if not actor_stopped and epoch > 0:
                 with torch.no_grad():
                     new_mu, new_std = self.actor(states)
                     kl = self.compute_kl_mean(old_mu, old_std, new_mu, new_std).item()
                 if kl > self.target_kl * 1.5:
-                    print(f"[PPO Update] Early stopping at epoch {epoch} due to KL {kl:.4f} > {self.target_kl * 1.5:.4f}")
-                    break
+                    print(f"[PPO Update] Actor early stopping at epoch {epoch} due to KL {kl:.4f} > {self.target_kl * 1.5:.4f}")
+                    actor_stopped = True
+                    final_kl = kl
 
             indices = torch.randperm(dataset_size)
             for start_idx in range(0, dataset_size, batch_size):
@@ -278,46 +291,52 @@ class PPOAgent:
                 b_returns = returns[batch_idx]
                 b_advantages = advantages[batch_idx]
                 
-                new_log_probs, entropy = self.actor.evaluate_actions(b_states, b_raw_actions)
-                
-                ratios = torch.exp(new_log_probs - b_old_log_probs)
-                
-                surr1 = ratios * b_advantages
-                surr2 = torch.clamp(ratios, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * b_advantages
-                policy_loss = -torch.min(surr1, surr2).mean()
-                
                 values = self.critic(b_states)
                 value_loss = (values - b_returns).pow(2).mean()
                 
-                loss = policy_loss + self.c_val * value_loss - self.c_ent * entropy.mean()
-                
-                self.actor_opt.zero_grad()
                 self.critic_opt.zero_grad()
-                loss.backward()
-                
-                nn.utils.clip_grad_norm_(self.actor.parameters(), max_norm=1.0)
+                value_loss.backward()
                 nn.utils.clip_grad_norm_(self.critic.parameters(), max_norm=1.0)
-
-                self.actor_opt.step()
                 self.critic_opt.step()
                 
-                actor_losses.append(policy_loss.item())
                 critic_losses.append(value_loss.item())
-                entropies.append(entropy.mean().item())
+
+                if not actor_stopped:
+                    new_log_probs, entropy = self.actor.evaluate_actions(b_states, b_raw_actions)
+                    
+                    ratios = torch.exp(new_log_probs - b_old_log_probs)
+                    surr1 = ratios * b_advantages
+                    surr2 = torch.clamp(ratios, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * b_advantages
+                    
+                    policy_loss = -torch.min(surr1, surr2).mean()
+                    
+                    # We compute total loss just for the actor part now
+                    actor_loss_total = policy_loss - self.c_ent * entropy.mean()
+                    
+                    self.actor_opt.zero_grad()
+                    actor_loss_total.backward()
+                    nn.utils.clip_grad_norm_(self.actor.parameters(), max_norm=1.0)
+                    self.actor_opt.step()
+                    
+                    actor_losses.append(policy_loss.item())
+                    entropies.append(entropy.mean().item())
                 
-        with torch.no_grad():
-            new_mu, new_std = self.actor(states)
-            final_kl = self.compute_kl_mean(old_mu, old_std, new_mu, new_std).item()
-            self.actor_lr = self.adjust_learning_rate(final_kl, self.actor_lr, min_lr=1e-6, max_lr=3e-4)
-            for param_group in self.actor_opt.param_groups:
-                param_group["lr"] = self.actor_lr
+        if not actor_stopped:
+            with torch.no_grad():
+                new_mu, new_std = self.actor(states)
+                final_kl = self.compute_kl_mean(old_mu, old_std, new_mu, new_std).item()
+
+        self.actor_lr = self.adjust_learning_rate(final_kl, self.actor_lr, min_lr=1e-6, max_lr=6e-4)
+        for param_group in self.actor_opt.param_groups:
+            param_group["lr"] = self.actor_lr
 
         return {
-            "actor_loss": np.mean(actor_losses),
+            "actor_loss": np.mean(actor_losses) if len(actor_losses) > 0 else 0.0,
             "critic_loss": np.mean(critic_losses),
-            "entropy": np.mean(entropies),
+            "entropy": np.mean(entropies) if len(entropies) > 0 else 0.0,
             "kl": final_kl,
-            "lr": self.actor_lr
+            "lr": self.actor_lr,
+            "critic_lr": self.critic_lr
         }
 
 # =============================================================================
@@ -334,7 +353,7 @@ def worker_process_fn(worker_id, action_queue, result_queue):
     jaw_qpos_adr = env.model.joint("robot6").qposadr[0]
 
     state, wstate = init_worker_episode(env, site_id, jaw_qpos_adr)
-    result_queue.put((state, 0.0, False, state, 0.0, None))
+    result_queue.put((state, 0.0, False, state, 0.0, None, None, False))
 
     while True:
         action = action_queue.get()
@@ -347,16 +366,18 @@ def worker_process_fn(worker_id, action_queue, result_queue):
 
         ik_failed = False
         old_jaw = state_obs[-1]
+        residual = None
         try:
-            execute_action(env, action, eef_xyz, eef_quat, "robotgripper")
+            _, residual = execute_action(env, action, eef_xyz, eef_quat, "robotgripper")
         except (np.linalg.LinAlgError, ValueError):
             ik_failed = True
+            residual = {"position_error_m": 0.05, "rotation_error_rad": 0.5}
 
         next_state_obs, next_cube_pos, next_cube_quat, next_eef_xyz, next_eef_quat, next_aligned = get_geometric_state(
             env, site_id, wstate["cube_body_id"], jaw_qpos_adr
         )
 
-        wstate["sim_time"] += NUM_SIM_CYCLES * 0.04
+        wstate["sim_time"] += NUM_SIM_CYCLES * 0.02
 
         reward, components = compute_reward(
             env=env,
@@ -369,23 +390,25 @@ def worker_process_fn(worker_id, action_queue, result_queue):
             cube_init_quat=wstate["cube_init_quat"],
             time_elapsed=wstate["sim_time"],
             old_jaw_pos=old_jaw,
+            ik_residual=residual
         )
 
         z_delta = next_cube_pos[2] - wstate["cube_init_pos"][2]
         success = float(z_delta > 0.05)
         done = (success > 0.5) or (wstate["sim_time"] >= 32.0) or ik_failed
+        timeout = (wstate["sim_time"] >= 32.0) and not (success > 0.5)
 
         for k, v in components.items():
             wstate["episode_components"][k].append(v)
 
         if done:
             ep_history = wstate["episode_components"].copy()
-            next_state, wstate = init_worker_episode(env, site_id, jaw_qpos_adr)
+            reset_state, wstate = init_worker_episode(env, site_id, jaw_qpos_adr)
         else:
             ep_history = None
-            next_state = next_state_obs
+            reset_state = None
 
-        result_queue.put((state_obs, reward, done, next_state, success, ep_history))
+        result_queue.put((state_obs, reward, done, next_state_obs, success, ep_history, reset_state, timeout))
 
 # =============================================================================
 # VALIDATION LOOP
@@ -422,15 +445,16 @@ def run_validation(agent, env, site_id, jaw_qpos_adr, num_episodes=5):
             
             old_jaw = state_obs[-1]
             ik_failed = False
+            residual = None
             try:
-                execute_action(env, action, eef_xyz, eef_quat, "robotgripper")
+                _, residual = execute_action(env, action, eef_xyz, eef_quat, "robotgripper")
             except (np.linalg.LinAlgError, ValueError):
                 ik_failed = True
 
             state_obs, cube_pos, cube_quat, eef_xyz, eef_quat, aligned_cube_quat = get_geometric_state(
                 env, site_id, cube_body_id, jaw_qpos_adr
             )
-            sim_time += NUM_SIM_CYCLES * 0.04
+            sim_time += NUM_SIM_CYCLES * 0.02
 
             reward, _ = compute_reward(
                 env=env,
@@ -443,6 +467,7 @@ def run_validation(agent, env, site_id, jaw_qpos_adr, num_episodes=5):
                 cube_init_pos=cube_init_pos,
                 cube_init_quat=cube_init_quat,
                 time_elapsed=sim_time,
+                ik_residual=residual
             )
             episode_reward += reward
 
@@ -472,7 +497,7 @@ def print_reward_breakdown(iteration, iteration_episodes):
     print("-" * 65)
     keys = [
         "approach", "jaw_closed", "grasp", "upright", "align",
-        "cube_xy", "cube_roll", "lift", "force", "time", "success"
+        "cube_xy", "cube_roll", "lift", "force", "time", "success", "action_penalty"
     ]
     
     accumulated_sums = {k: [] for k in keys}
@@ -564,18 +589,22 @@ def run_rollouts(agent, buffer, num_workers, steps_per_update, action_queues, re
         next_states = []
         noisy_next_states = []
         for i in range(num_workers):
-            state_i, reward_i, done_i, next_state_i, success_i, ep_history_i = results[i]
+            state_i, reward_i, done_i, next_state_i, success_i, ep_history_i, reset_state_i, timeout_i = results[i]
             
             noisy_next_state_i = add_observation_noise(next_state_i)
             noisy_next_states.append(noisy_next_state_i)
 
             buffer.push(
                 noisy_states[i], batch_actions[i], batch_raw_actions[i],
-                batch_log_probs[i], reward_i, noisy_next_state_i, done_i
+                batch_log_probs[i], reward_i, noisy_next_state_i, done_i, timeout_i
             )
 
             episode_rewards[i] += reward_i
-            next_states.append(next_state_i)
+            
+            if reset_state_i is not None:
+                next_states.append(reset_state_i)
+            else:
+                next_states.append(next_state_i)
 
             if done_i:
                 total_episodes_finished += 1
@@ -611,8 +640,8 @@ def main_training_loop():
     checkpoint_dir = "./checkpoints_direct"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    start_episode = load_checkpoint_if_exists(agent, checkpoint_dir, reset_critic=True, reset_entropy=-0.2)
-    update_threshold = 2048
+    start_episode = load_checkpoint_if_exists(agent, checkpoint_dir, reset_critic=False, reset_entropy=False)
+    update_threshold = 2560
     best_success_rate = 0.0
     best_val_reward = -float('inf')
 
@@ -629,7 +658,7 @@ def main_training_loop():
     # Handshake
     current_states = []
     for i in range(num_workers):
-        init_state, _, _, _, _, _ = result_queues[i].get()
+        init_state, _, _, _, _, _, _, _ = result_queues[i].get()
         current_states.append(init_state)
     current_states = np.array(current_states)
 
@@ -656,7 +685,7 @@ def main_training_loop():
             print_reward_breakdown(iteration, iteration_episodes)
 
             print(f"\n[Training] Triggering PPO Update on {len(buffer)} transitions...")
-            metrics = agent.update(buffer, batch_size=256, K_epochs=10, num_workers=num_workers)
+            metrics = agent.update(buffer, batch_size=256, K_epochs=50, num_workers=num_workers)
             buffer.clear()
 
             mean_rew = np.mean(moving_rewards) if moving_rewards else 0.0
@@ -667,15 +696,15 @@ def main_training_loop():
             )
             print(
                 f"Loss A: {metrics['actor_loss']:.4f} | C: {metrics['critic_loss']:.1f} | "
-                f"Ent: {metrics['entropy']:.3f} | KL: {metrics['kl']:.4f} | LR: {metrics['lr']:.1e}"
+                f"Ent: {metrics['entropy']:.3f} | KL: {metrics['kl']:.4f} | LR A: {metrics['lr']:.1e} | C: {metrics['critic_lr']:.1e}"
             )
 
-            if (iteration + 1) % 10 == 0:
+            if (iteration + 1) % 15 == 0:
                 torch.save(agent.actor.state_dict(), os.path.join(checkpoint_dir, f"ppo_actor_{iteration + 1:03d}.pth"))
                 torch.save(agent.critic.state_dict(), os.path.join(checkpoint_dir, f"ppo_critic_{iteration + 1:03d}.pth"))
                 print(f"[Checkpoint] Saved standard checkpoints at iteration {iteration + 1}")
 
-                val_reward, val_success = run_validation(agent, env, site_id, jaw_qpos_adr, num_episodes=5)
+                val_reward, val_success = run_validation(agent, env, site_id, jaw_qpos_adr, num_episodes=10)
                 if val_success > best_success_rate or (val_success == best_success_rate and val_reward > best_val_reward):
                     best_success_rate = val_success
                     best_val_reward = val_reward
