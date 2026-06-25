@@ -17,8 +17,7 @@ print(PROJECT_ROOT)
 
 import numpy as np
 import mujoco
-from rcs.envs.configs import EmptyWorldSO101
-from rcs.envs.base import ControlMode, RelativeTo
+# RCS imports moved into build_so101_env to allow bypassing them on Colab
 
 
 
@@ -35,6 +34,21 @@ def build_so101_env():
     Acts strictly as a structural builder, free of runtime randomization 
     or debugging side-effects.
     """
+    import os
+    import mujoco
+    from pathlib import Path
+    
+    mjb_path = Path(__file__).resolve().parent.parent / "compiled_scene.mjb"
+    if os.path.exists(mjb_path):
+        print(f"Loading precompiled scene from {mjb_path}...")
+        model = mujoco.MjModel.from_binary_path(str(mjb_path))
+        data = mujoco.MjData(model)
+        return model, data
+        
+    print("Falling back to RCS scene builder...")
+    from rcs.envs.configs import EmptyWorldSO101
+    from rcs.envs.base import ControlMode, RelativeTo
+
     scene = EmptyWorldSO101()
     cfg = scene.config()
     
