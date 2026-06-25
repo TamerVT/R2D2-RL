@@ -23,6 +23,8 @@ from scipy.spatial.transform import Rotation as R
 import multiprocessing
 import glob
 from tqdm import tqdm
+import cv2
+from collections import deque
 
 from env.Environment import Environment
 from PPO_networks import PPOActor, PPOCritic
@@ -347,13 +349,27 @@ def worker_process_fn(worker_id, action_queue, result_queue):
     from env.Environment import Environment
     import mujoco
     import numpy as np
+    import cv2
+    from collections import deque
 
     env = Environment(render_scene=False, render_roboteye=False)
+    env.make_renderer(width=128, height=128)
     site_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_SITE, "robotgripper")
     jaw_qpos_adr = env.model.joint("robot6").qposadr[0]
+    
+    image_buffer = deque(maxlen=3)
 
     state, wstate = init_worker_episode(env, site_id, jaw_qpos_adr)
-    result_queue.put((state, 0.0, False, state, 0.0, None, None, False))
+    
+    for _ in range(3):
+        try:
+            img_bin = env.Cam_preprocessed().astype(np.float32) / 255.0
+            image_buffer.append(img_bin)
+        except Exception:
+            pass
+
+    # Initial handshake
+    result_queue.put((state, 0.0, False, state, 0.0, None, None, False, None))
 
     while True:
         action = action_queue.get()
@@ -393,6 +409,20 @@ def worker_process_fn(worker_id, action_queue, result_queue):
             ik_residual=residual
         )
 
+        # Capture next image
+        try:
+            img_bin = env.Cam_preprocessed().astype(np.float32) / 255.0
+            image_buffer.append(img_bin)
+        except Exception:
+            pass # Fail gracefully if renderer drops a frame
+            
+        true_target = next_state_obs[:6].copy()
+        
+        if len(image_buffer) == 3:
+            data_tuple = (np.stack(list(image_buffer), axis=0), true_target)
+        else:
+            data_tuple = None
+
         z_delta = next_cube_pos[2] - wstate["cube_init_pos"][2]
         success = float(z_delta > 0.05)
         done = (success > 0.5) or (wstate["sim_time"] >= 32.0) or ik_failed
@@ -404,11 +434,17 @@ def worker_process_fn(worker_id, action_queue, result_queue):
         if done:
             ep_history = wstate["episode_components"].copy()
             reset_state, wstate = init_worker_episode(env, site_id, jaw_qpos_adr)
+            for _ in range(3):
+                try:
+                    img_bin = env.Cam_preprocessed().astype(np.float32) / 255.0
+                    image_buffer.append(img_bin)
+                except Exception:
+                    pass
         else:
             ep_history = None
             reset_state = None
 
-        result_queue.put((state_obs, reward, done, next_state_obs, success, ep_history, reset_state, timeout))
+        result_queue.put((state_obs, reward, done, next_state_obs, success, ep_history, reset_state, timeout, data_tuple))
 
 # =============================================================================
 # VALIDATION LOOP
@@ -572,7 +608,7 @@ def load_checkpoint_if_exists(agent, checkpoint_dir, reset_critic=False, reset_e
                     continue
     return start_episode
 
-def run_rollouts(agent, buffer, num_workers, steps_per_update, action_queues, result_queues, current_states, episode_rewards, moving_rewards, moving_success_rates, iteration_episodes):
+def run_rollouts(agent, buffer, num_workers, steps_per_update, action_queues, result_queues, current_states, episode_rewards, moving_rewards, moving_success_rates, iteration_episodes, visual_data_buffer):
     """Runs parallel rollouts for steps_per_update steps, collecting transitions in buffer."""
     noisy_states = np.array([add_observation_noise(s) for s in current_states])
     total_episodes_finished = 0
@@ -589,10 +625,13 @@ def run_rollouts(agent, buffer, num_workers, steps_per_update, action_queues, re
         next_states = []
         noisy_next_states = []
         for i in range(num_workers):
-            state_i, reward_i, done_i, next_state_i, success_i, ep_history_i, reset_state_i, timeout_i = results[i]
+            state_i, reward_i, done_i, next_state_i, success_i, ep_history_i, reset_state_i, timeout_i, data_tuple_i = results[i]
             
             noisy_next_state_i = add_observation_noise(next_state_i)
             noisy_next_states.append(noisy_next_state_i)
+            
+            if data_tuple_i is not None:
+                visual_data_buffer.append(data_tuple_i)
 
             buffer.push(
                 noisy_states[i], batch_actions[i], batch_raw_actions[i],
@@ -658,7 +697,7 @@ def main_training_loop():
     # Handshake
     current_states = []
     for i in range(num_workers):
-        init_state, _, _, _, _, _, _, _ = result_queues[i].get()
+        init_state, _, _, _, _, _, _, _, _ = result_queues[i].get()
         current_states.append(init_state)
     current_states = np.array(current_states)
 
@@ -667,6 +706,8 @@ def main_training_loop():
     moving_rewards = []
     moving_success_rates = []
     steps_per_update = update_threshold // num_workers
+    
+    visual_data_buffer = []
 
     print(f"[Training] Launching direct PPO loop. Steps per update: {steps_per_update}")
 
@@ -678,7 +719,7 @@ def main_training_loop():
                 agent, buffer, num_workers, steps_per_update,
                 action_queues, result_queues, current_states,
                 episode_rewards, moving_rewards, moving_success_rates,
-                iteration_episodes
+                iteration_episodes, visual_data_buffer
             )
             total_episodes_finished += ep_fin
 
@@ -698,6 +739,16 @@ def main_training_loop():
                 f"Loss A: {metrics['actor_loss']:.4f} | C: {metrics['critic_loss']:.1f} | "
                 f"Ent: {metrics['entropy']:.3f} | KL: {metrics['kl']:.4f} | LR A: {metrics['lr']:.1e} | C: {metrics['critic_lr']:.1e}"
             )
+            
+            # Save visual dataset
+            if len(visual_data_buffer) > 0:
+                print(f"[Data Collection] Accumulated {len(visual_data_buffer)} visual frames, saving...")
+                images, targets = zip(*visual_data_buffer)
+                images = np.array(images, dtype=np.float32)
+                targets = np.array(targets, dtype=np.float32)
+                dataset_path = os.path.join(checkpoint_dir, f"visual_dataset_iter_{iteration + 1:03d}.npz")
+                np.savez_compressed(dataset_path, images=images, targets=targets)
+                visual_data_buffer.clear()
 
             if (iteration + 1) % 15 == 0:
                 torch.save(agent.actor.state_dict(), os.path.join(checkpoint_dir, f"ppo_actor_{iteration + 1:03d}.pth"))
@@ -723,4 +774,8 @@ def main_training_loop():
         print("[Training] All workers shut down.")
 
 if __name__ == "__main__":
+    try:
+        multiprocessing.set_start_method("spawn", force=True)
+    except RuntimeError:
+        pass
     main_training_loop()

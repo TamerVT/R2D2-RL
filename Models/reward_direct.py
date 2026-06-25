@@ -196,13 +196,13 @@ def compute_reward(
     tilt_y = np.min([euler_angles[1] % 90, 90 - (euler_angles[1] % 90)])
     cube_roll = -0.02 * (tilt_x + tilt_y) * intensity_lift
 
-    lift = 0.2 * max(0.0, z_delta) + 10.0 * (1.0 - intensity_lift)
+    lift = 0.2 * max(0.0, z_delta) + 1.0 * (1.0 - intensity_lift)
     success = 0.0
 
     if z_delta > 0.018:
         lift += 2.0 * z_delta
     if z_delta > 0.05:
-        success += 250.0
+        success += 1000.0
 
     # Global Penalties
     actuator_forces = env.data.actuator_force.copy()
@@ -210,7 +210,7 @@ def compute_reward(
     jaw_force = actuator_forces[5]
     # Penalize arm torques normally, but jaw torque only very slightly
     penalty_force = -0.001 * (np.sum(np.square(arm_forces)) + 0.05 * np.square(jaw_force))
-    penalty_time = -0.01 * time_elapsed
+    penalty_time = -1.0 * time_elapsed
 
     # Unreachable state penalty (Action Tracking Penalty)
     action_penalty = 0.0
@@ -222,9 +222,9 @@ def compute_reward(
         # The 5-DOF arm cannot perfectly track arbitrary 6D poses, so small IK residuals are guaranteed.
         # We add a deadzone so we don't punish the network for the arm's kinematic deficiency.
         if trans_error > 0.01:
-            action_penalty -= 50.0 * (trans_error - 0.01)
+            action_penalty -= 150.0 * (trans_error - 0.01)
         if rot_error > 0.2:
-            action_penalty -= 5.0 * (rot_error - 0.2)
+            action_penalty -= 15.0 * (rot_error - 0.2)
 
     grasp += 0.5 if jaw_contact and finger_contact and jaw_force < - 0.5 else 0.0
     total_reward = (

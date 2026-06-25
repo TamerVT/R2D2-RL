@@ -193,3 +193,69 @@ class PPOCritic(nn.Module):
     def forward(self, state):
         state = self.preprocess_state(state)
         return self.net(state)
+
+# =============================================================================
+# 3. PPO NEURAL NETWORK ARCHITECTURES FOR TRAJECTORY (5 NODES)
+# =============================================================================
+class PPOTrajActor(nn.Module):
+    def __init__(self, state_dim=42, action_dim=35, hidden_dim=512):
+        super().__init__()
+        # State dim: 7D cube relative to node 2 + 5 waypoints * 7D = 42D
+        # Action dim: 5 waypoints * 7D = 35D
+        self.net = nn.Sequential(
+            nn.Linear(state_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU()
+        )
+        self.mu = nn.Linear(hidden_dim, action_dim)
+        self.log_std = nn.Parameter(torch.ones(action_dim) * -1.2)
+
+    def forward(self, state):
+        if isinstance(state, list):
+            state = np.array(state)
+        if not torch.is_tensor(state):
+            state = torch.tensor(state, dtype=torch.float32, device=device)
+        x = self.net(state)
+        mu = torch.tanh(self.mu(x))
+        std = self.log_std.exp().expand_as(mu)
+        return mu, std
+
+    def sample_action(self, state, evaluate=False):
+        mu, std = self.forward(state)
+        if evaluate:
+            action = torch.clamp(mu, -1.0, 1.0)
+            return action, torch.zeros(state.size(0), 1, device=state.device), mu
+        else:
+            dist = Normal(mu, std)
+            x_t = dist.rsample()
+            action = torch.clamp(x_t, -1.0, 1.0)
+            log_prob = dist.log_prob(x_t).sum(dim=-1, keepdim=True)
+            return action, log_prob, x_t
+
+    def evaluate_actions(self, states, raw_actions):
+        mu, std = self.forward(states)
+        dist = Normal(mu, std)
+        log_prob = dist.log_prob(raw_actions).sum(dim=-1, keepdim=True)
+        entropy = dist.entropy().sum(dim=-1, keepdim=True)
+        return log_prob, entropy
+
+class PPOTrajCritic(nn.Module):
+    def __init__(self, state_dim=42, hidden_dim=512):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(state_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, 1)
+        )
+
+    def forward(self, state):
+        if isinstance(state, list):
+            state = np.array(state)
+        if not torch.is_tensor(state):
+            state = torch.tensor(state, dtype=torch.float32, device=device)
+        return self.net(state)

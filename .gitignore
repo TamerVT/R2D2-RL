@@ -35,3 +35,5 @@ videos/
 scratch/
 checkpoints_direct/
 .vscode/
+checkpoints_traj/
+Best_chkp/

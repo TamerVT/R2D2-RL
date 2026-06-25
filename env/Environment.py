@@ -9,6 +9,7 @@ import mujoco
 import numpy as np
 import copy
 import cv2
+from scipy.spatial.transform import Rotation as R
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -21,6 +22,12 @@ from env.UTIL_cube import randomize_cube_positions_method
 from env.calibrate_colors import detect_all
 from env.UTIL_vision import findxy_backend
 from env.env_factory import build_so101_env
+from env.UTIL_grabber import (
+    load_actor_method, 
+    load_vision_method, 
+    get_rel_cube_state_direct,
+    execute_action
+)
 
 class Environment:
     def __init__(self, render_scene = False, render_roboteye = False):
@@ -63,6 +70,8 @@ class Environment:
         # current active cube
         self.cube_color = None
         self.cubexy = None
+        self.actor = None
+        self.cubefinder = None
           
     def randomize_background(self, low=0.3, high=0.7, seed=None):
         import numpy as np
@@ -95,6 +104,107 @@ class Environment:
         
     def randomize_cube_pos(self):
         randomize_cube_positions_method(self)
+        
+    def get_rel_cube_state(self, initial_xy):
+        """Gets the relative cube position and orientation in the end-effector frame."""
+        site_name = "robotgripper"
+        site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, site_name)
+        
+        # Identify the cube closest to the target initial scan position to disambiguate
+        closest_body_id = -1
+        min_dist = float('inf')
+        for i in range(self.model.nbody):
+            body_name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, i)
+            if body_name and "cube" in body_name.lower():
+                body_pos = self.data.xpos[i]
+                dist = np.linalg.norm(body_pos[:2] - initial_xy[:2])
+                if dist < min_dist:
+                    min_dist = dist
+                    closest_body_id = i
+                    
+        if closest_body_id == -1:
+            raise ValueError(f"No cube body found near scanning position {initial_xy}.")
+            
+        # Capture raw poses from MuJoCo
+        mujoco.mj_forward(self.model, self.data)
+        cube_xyz = self.data.xpos[closest_body_id].copy()
+        cube_quat_scipy = R.from_matrix(self.data.xmat[closest_body_id].reshape(3, 3)).as_quat()
+        
+        eef_xyz = self.data.site_xpos[site_id].copy()
+        mj_quat = np.zeros(4)
+        mujoco.mju_mat2Quat(mj_quat, self.data.site_xmat[site_id].flatten())
+        eef_quat_scipy = np.array([mj_quat[1], mj_quat[2], mj_quat[3], mj_quat[0]])
+        
+        # Compute aligned symmetry and target errors via the concise wrapper
+        return get_rel_cube_state_direct(cube_xyz, cube_quat_scipy, eef_xyz, eef_quat_scipy)
+
+    def grab_cube(self, initial_xy, type_actor='direct'):
+        if self.actor is None:
+            self.actor = load_actor_method(type_actor)
+        if self.cubefinder is None:
+            self.cubefinder = load_vision_method()
+            
+        # Identify the cube we are tracking based on initial_xy
+        closest_body_id = -1
+        min_dist = float('inf')
+        for i in range(self.model.nbody):
+            body_name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, i)
+            if body_name and "cube" in body_name.lower():
+                body_pos = self.data.xpos[i]
+                dist = np.linalg.norm(body_pos[:2] - initial_xy[:2])
+                if dist < min_dist:
+                    min_dist = dist
+                    closest_body_id = i
+                    
+        if closest_body_id == -1:
+            raise ValueError(f"No cube body found near scanning position {initial_xy}.")
+            
+        init_z = self.data.xpos[closest_body_id][2].copy()
+        jaw_qpos_adr = self.model.joint("robot6").qposadr[0]
+        
+        t_max = 32
+        dt = 0.2
+        steps = int(t_max / dt)
+        
+        site_name = "robotgripper"
+        site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, site_name)
+        
+        print(f"[grab_cube] Commencing direct action grab for cube near {initial_xy}...")
+        
+        for step in range(steps):
+            # 1. Infer relative position using vision (passing the tracking coordinates)
+            cubevec = self.cubefinder.get_state(self, initial_xy)
+            
+            # Check success (cube was successfully lifted by 5cm)
+            current_z = self.data.xpos[closest_body_id][2]
+            if current_z - init_z > 0.05:
+                print(f"[grab_cube] Success! Cube lifted by {(current_z - init_z)*100:.2f} cm.")
+                return True
+                
+            # 2. Get actions from the actor
+            current_jaw_pos = self.data.qpos[jaw_qpos_adr]
+            state = np.concatenate([cubevec, [current_jaw_pos]])
+            action = self.actor.get_action(state)
+            
+            # 3. Simulate the robot
+            eef_xyz = self.data.site_xpos[site_id].copy()
+            mj_quat = np.zeros(4)
+            mujoco.mju_mat2Quat(mj_quat, self.data.site_xmat[site_id].flatten())
+            eef_quat = np.array([mj_quat[1], mj_quat[2], mj_quat[3], mj_quat[0]])
+            
+            try:
+                execute_action(self, action, eef_xyz, eef_quat, site_name)
+            except (np.linalg.LinAlgError, ValueError) as e:
+                print(f"[grab_cube] IK Solver Failed: {e}")
+                break
+                
+        # Final success check after loop
+        current_z = self.data.xpos[closest_body_id][2]
+        if current_z - init_z > 0.05:
+            return True
+            
+        print("[grab_cube] Failure: Cube could not be lifted.")
+        return False
         
     def simulate_scene(self, joint_action, gripper_action, num_cycles = None):
         # advances sim 0.04s
@@ -242,14 +352,21 @@ class Environment:
         # if self.colorcalib == False:
         #     self.colorcalib = self.run_chromatic_calibration()
         # self.cubexy = findxy_backend(self, color)
-        
+        self.robot_get(self.after_scan, 1.74533)
         body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, color+'_cube_body')
         ground_truth_xyz = self.data.xpos[body_id].copy()
-        
+        if False:
+            return False
         self.cubexy = ground_truth_xyz[:2]
+        return True
 
-
-    def getclose_to_cube(self, radius=0.03, gripper_action=-1.0):
+    def find_bowl(self):
+        """Mocks finding a bowl and stores its coordinates."""
+        # For now, we hardcode the bowl coordinates as a placeholder.
+        # In the future, this could be extracted from a bowl XML object or vision.
+        self.bowlxy = np.array([0.15, 0.2]) # Example fixed coordinates
+        
+    def getclose_to_cube(self, radius=0.03, gripper_action=-1.0, tolerance=0.003):
         """Places the gripper close to the cube directly from above, pointing straight down,
         holding the wrist roll axis completely frozen to optimize pure 3D positioning.
         """
@@ -275,6 +392,9 @@ class Environment:
         self.robot_get(candidate_joints, gripper_action)
         for _ in range(20):
             self.simulate_scene(candidate_joints, gripper_action)
+            current_xyz = self.data.site_xpos[site_id].copy()
+            if np.linalg.norm(current_xyz - target_pos) <= tolerance:
+                break
             
         final_xyz = self.data.site_xpos[site_id].copy()
         return final_xyz
@@ -584,156 +704,83 @@ class Environment:
         
 
 class NodeAlignedTrajectory:
-    """A double-buffered trajectory generator that synchronizes asynchronous 
-    neural network updates exactly at spline node boundaries.
+    """A minimal trajectory generator supporting 5-waypoint prediction,
+    25Hz step intervals, and overlapping linear blending.
     """
-    def __init__(self, trajectory_steps=10, segment_duration=0.2, state_dim=7):
-        self.trajectory_steps = int(trajectory_steps)
+    def __init__(self, state_dim=7):
+        self.history_points = 2
+        self.future_points = 2
+        self.total_nodes = self.history_points + self.future_points + 1 # 5 total
         self.state_dim = int(state_dim)
-        self.segment_duration = float(segment_duration)
+        self.node_duration = 0.8  # 0.8 seconds between nodes
         
-        # Memory Buffers
-        self.current_waypoints = np.zeros((0, self.state_dim), dtype=np.float32)
-        self.pending_waypoints = None
-        self.pending_snapshot_index = None
+        self.waypoints = np.zeros((self.total_nodes, self.state_dim), dtype=np.float32)
+        self.old_waypoints = np.zeros((self.total_nodes, self.state_dim), dtype=np.float32)
         
-        # Spline Storage (The Placeholder Memory)
-        self.active_coeffs = None
-        self.transition_coeffs = None
-        
-        # State Tracking
-        self.active_index = 0
-        self.time_since_segment_start = 0.0
-        self.is_in_transition = False
+        self.active_idx = 0
+        self.time_since_node = 0.0
         self.current_state = np.zeros(self.state_dim, dtype=np.float32)
 
+        self.is_blending = False
+        self.blend_alpha = 0.0
+
     def reset(self, initial_state):
-        """Initializes the trajectory tracking layout."""
         self.current_state = np.asarray(initial_state, dtype=np.float32).copy()
-        self.current_waypoints = np.tile(self.current_state, (self.trajectory_steps, 1))
-        self.pending_waypoints = None
-        self.pending_snapshot_index = None
-        self.active_coeffs = None
-        self.transition_coeffs = None
-        self.active_index = 0
-        self.time_since_segment_start = 0.0
-        self.is_in_transition = False
-        self._fit_next_regular_segment()
+        self.waypoints = np.tile(self.current_state, (self.total_nodes, 1))
+        self.active_idx = 0
+        self.time_since_node = 0.0
+        self.is_blending = False
 
-    def get_snapshot_context(self):
-        """Called right before triggering inference. Captures the exact node 
-        index and coordinate boundary for the network's reference frame.
-        """
-        # If we are mid-segment, the 'next possible node' is active_index + 1
-        if self.time_since_segment_start > 0.0 and self.active_index < len(self.current_waypoints) - 1:
-            snap_idx = self.active_index + 1
-        else:
-            snap_idx = self.active_index
+    def get_snapshot(self):
+        """Returns the full 5-waypoint buffer for inference at the exact middle node (index 2)."""
+        return self.waypoints.copy()
 
-        snap_state = self.current_waypoints[snap_idx].copy()
-        return snap_idx, snap_state
+    def get_waypoints(self):
+        """Returns current waypoints to feed into the reward function."""
+        return self.waypoints.copy()
 
-    def schedule_update(self, waypoint_deltas, snapshot_index):
-        """Receives new predictions from the network thread/process and swaps instantly,
-        initiating a transition segment from the current physical state.
-        """
-        waypoint_deltas = np.asarray(waypoint_deltas, dtype=np.float32).reshape(-1, self.state_dim)
+    def update_trajectory(self, new_waypoints):
+        """Swaps to the new 5 predicted nodes and initiates a smooth blend."""
+        self.old_waypoints = self.waypoints.copy()
+        self.waypoints = np.asarray(new_waypoints, dtype=np.float32).copy()
         
-        # Decode deltas relative to the exact historical snapshot node state
-        base_state = self.current_waypoints[snapshot_index]
-        cumulative = np.cumsum(waypoint_deltas, axis=0)
-        new_waypoints = base_state + cumulative
-        
-        # 1. Capture the current physical state as the starting point of the transition
-        old_segment_end = self.current_state.copy()
-        
-        # 2. Target the first node of the new trajectory
-        target_new_index = 0
-        new_target_node = new_waypoints[target_new_index].copy()
-        
-        # 3. Generate the linear transition bridge
-        self.transition_coeffs = self._fit_transition_coefficients(old_segment_end, new_target_node)
-        self.is_in_transition = True
-        
-        # 4. Swap the current buffer memory completely over to the new plan
-        self.current_waypoints = new_waypoints
-        self.active_index = target_new_index
-        
-        # 5. Reset segment clock to start the transition segment from 0
-        self.time_since_segment_start = 0.0
-
-    def _fit_spline_coefficients(self, start, end):
-        """Computes standard boundary cubic Hermite coefficients over absolute segment duration."""
-        Tau = max(self.segment_duration, 1e-6)
-        delta = end - start
-        
-        coeffs = np.zeros((4, self.state_dim), dtype=np.float32)
-        coeffs[0] = start
-        coeffs[1] = np.zeros(self.state_dim, dtype=np.float32) # Target zero boundary velocity
-        coeffs[2] = 3.0 * delta / (Tau ** 2)
-        coeffs[3] = -2.0 * delta / (Tau ** 3)
-        return coeffs
-
-    def _fit_transition_coefficients(self, start, end):
-        """Computes linear transition coefficients for the 0.2s bridge interval."""
-        delta = end - start
-        coeffs = np.zeros((2, self.state_dim), dtype=np.float32)
-        coeffs[0] = start
-        coeffs[1] = delta
-        return coeffs
-
-    def _fit_next_regular_segment(self):
-        if self.active_index >= len(self.current_waypoints):
-            self.active_coeffs = None
-            return
-            
-        start = self.current_state.copy()
-        end = self.current_waypoints[self.active_index]
-        self.active_coeffs = self._fit_spline_coefficients(start, end)
+        # Shift the index back by 2. The new history (nodes 0, 1) 
+        # corresponds temporally to the old future (nodes 2, 3 or 3, 4).
+        self.active_idx = max(0, self.active_idx - 2)
+        self.is_blending = True
+        self.blend_alpha = 0.0
 
     def step(self, dt):
-        """Advances the high-frequency clock (0.04s loop). Synchronizes and 
-        swaps buffers seamlessly at segment completions.
-        """
-        self.time_counter_advance = dt
-        self.time_since_segment_start += dt
-        Tau = self.segment_duration
+        """Advances the state (e.g. called at 25Hz -> dt=0.04s)."""
+        self.time_since_node += dt
+        if self.time_since_node >= self.node_duration:
+            self.time_since_node -= self.node_duration
+            self.active_idx = min(self.active_idx + 1, self.total_nodes - 1)
 
-        # --- NODE BOUNDARY ENCOUNTERED ---
-        if self.time_since_segment_start >= Tau:
-            self.time_since_segment_start -= Tau
-            
-            # If we were running a transition segment, it is now complete
-            if self.is_in_transition:
-                self.is_in_transition = False
-                self.transition_coeffs = None
-            else:
-                # Normal operation: Advance to the next sequential node
-                self.active_index = min(self.active_index + 1, len(self.current_waypoints) - 1)
-
-            # Re-fit our tracking equations for the newly entered segment window
-            self._fit_next_regular_segment()
-
-        # --- EVALUATE ACTIVE SPLINE AT CURRENT TIME INTERCEPT ---
-        t = self.time_since_segment_start
+        idx1 = self.active_idx
+        idx2 = min(idx1 + 1, self.total_nodes - 1)
+        segment_alpha = np.clip(self.time_since_node / self.node_duration, 0.0, 1.0)
         
-        if self.is_in_transition and self.transition_coeffs is not None:
-            # Follow the linear transition bridge curve
-            alpha = np.clip(t / max(Tau, 1e-6), 0.0, 1.0)
-            self.current_state = self.transition_coeffs[0] + self.transition_coeffs[1] * alpha
-        elif self.active_coeffs is not None:
-            # Follow the active standard trajectory curve
-            self.current_state = (
-                self.active_coeffs[0] + 
-                self.active_coeffs[1] * t + 
-                self.active_coeffs[2] * (t ** 2) + 
-                self.active_coeffs[3] * (t ** 3)
-            )
+        # Base linear interpolation on the active trajectory
+        new_state = self.waypoints[idx1] * (1 - segment_alpha) + self.waypoints[idx2] * segment_alpha
+        
+        if self.is_blending:
+            # Linearly interpolate between old nodes (idx+2) and new nodes (idx)
+            old_idx1 = min(idx1 + 2, self.total_nodes - 1)
+            old_idx2 = min(idx2 + 2, self.total_nodes - 1)
+            old_state = self.old_waypoints[old_idx1] * (1 - segment_alpha) + self.old_waypoints[old_idx2] * segment_alpha
+            
+            # Fade over the course of one node duration
+            self.blend_alpha += dt / self.node_duration
+            fade = np.clip(self.blend_alpha, 0.0, 1.0)
+            
+            self.current_state = old_state * (1 - fade) + new_state * fade
+            
+            if fade >= 1.0:
+                self.is_blending = False
         else:
-            # Fallback safety hold
-            if len(self.current_waypoints) > 0:
-                self.current_state = self.current_waypoints[-1].copy()
-
+            self.current_state = new_state
+            
         return self.current_state.copy()
 
 
