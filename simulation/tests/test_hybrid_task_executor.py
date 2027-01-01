@@ -1,13 +1,13 @@
 import unittest
 
-from r2d2_rl.tests import BASE_CONFIG_PATH
+from simulation.tests import BASE_CONFIG_PATH
 
 import numpy as np
 
-from r2d2_rl.estimation.block_belief import BlockBelief
-from r2d2_rl.hybrid_control_rl.config import load_yaml_config
-from r2d2_rl.planning.hybrid_waypoint_planner import HybridWaypointPlanner
-from r2d2_rl.runtime.hybrid_task_executor import HybridTaskExecutor, HybridTaskState, TaskGoal
+from simulation.estimation.block_belief import BlockBelief
+from simulation.hybrid_control_rl.config import load_yaml_config
+from simulation.planning.hybrid_waypoint_planner import HybridWaypointPlanner
+from simulation.runtime.hybrid_task_executor import HybridTaskExecutor, HybridTaskState, TaskGoal
 
 
 def _belief(color: str = "green", xy=(0.20, -0.03)) -> BlockBelief:

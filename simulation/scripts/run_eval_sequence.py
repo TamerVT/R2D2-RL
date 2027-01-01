@@ -12,14 +12,14 @@ policy retained only as a fallback for plumbing smoke tests.
 Examples::
 
     # Eval 2 (clutter, single goal):
-    python r2d2_rl/scripts/run_eval_sequence.py \
-        --config r2d2_rl/configs/hybrid_control_rl/eval2.yaml \
-        --output-dir r2d2_rl/outputs/eval2_smoke --save-images
+    python simulation/scripts/run_eval_sequence.py \
+        --config simulation/configs/hybrid_control_rl/eval2.yaml \
+        --output-dir simulation/outputs/eval2_smoke --save-images
 
     # Eval 3 (3 goals):
-    python r2d2_rl/scripts/run_eval_sequence.py \
-        --config r2d2_rl/configs/hybrid_control_rl/eval3.yaml \
-        --output-dir r2d2_rl/outputs/eval3_run --save-images
+    python simulation/scripts/run_eval_sequence.py \
+        --config simulation/configs/hybrid_control_rl/eval3.yaml \
+        --output-dir simulation/outputs/eval3_run --save-images
 """
 
 from __future__ import annotations
@@ -34,12 +34,12 @@ from pathlib import Path
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-R2D2_RL = REPO_ROOT / "r2d2_rl"
-sys.path.insert(0, str(R2D2_RL))
+SIMULATION = REPO_ROOT / "simulation"
+sys.path.insert(0, str(SIMULATION))
 
-DEFAULT_OUT = R2D2_RL / "outputs" / "eval_sequence"
+DEFAULT_OUT = SIMULATION / "outputs" / "eval_sequence"
 DEFAULT_PREGRASP_ARTIFACTS = REPO_ROOT / "p3_required_sim_training_artifacts.zip"
-DEFAULT_REGRESSOR = R2D2_RL / "outputs" / "pregrasp_regressor" / "best_pregrasp_mlp.pt"
+DEFAULT_REGRESSOR = SIMULATION / "outputs" / "pregrasp_regressor" / "best_pregrasp_mlp.pt"
 
 
 @dataclass
@@ -59,7 +59,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--config",
         type=Path,
-        default=R2D2_RL / "configs" / "hybrid_control_rl" / "eval3.yaml",
+        default=SIMULATION / "configs" / "hybrid_control_rl" / "eval3.yaml",
     )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--seed", type=int, default=0)
@@ -69,7 +69,7 @@ def parse_args() -> argparse.Namespace:
         "--use-pregrasp-regressor",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Use Flo's xy->joint pregrasp regressor for each approach phase.",
+        help="Use the xy->joint pregrasp regressor for each approach phase.",
     )
     parser.add_argument(
         "--pregrasp-regressor-checkpoint",

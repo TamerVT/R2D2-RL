@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from r2d2_rl.estimation.block_belief import BlockBelief
-from r2d2_rl.runtime.pick101_align_grasp_policy import (
+from simulation.estimation.block_belief import BlockBelief
+from simulation.runtime.pick101_align_grasp_policy import (
     build_pick101_observation,
     normalize_pick101_observation,
     pick101_action_to_controller,

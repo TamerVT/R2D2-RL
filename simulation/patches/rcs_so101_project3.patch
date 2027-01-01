@@ -49,7 +49,7 @@ index b5bb31d..cbb6d1e 100644
                                      <geom type="mesh" class="visual" pos="5.55112e-17 -0.000218214 0.000949706" quat="0 1 0 0" mesh="wrist_roll_follower_so101_v1" material="wrist_roll_follower_so101_v1_material" />
                                      <geom type="mesh" class="collision" pos="5.55112e-17 -0.000218214 0.000949706" quat="0 1 0 0" mesh="wrist_roll_follower_so101_v1" material="wrist_roll_follower_so101_v1_material" />
 +
-+                                    <!-- Project 3 wrist camera (restored to Flo's original
++                                    <!-- Project 3 wrist camera (restored to the original
 +                                    placement inside gripper_body).  Camera looks along its
 +                                    local -Z axis (MuJoCo convention).  The camera rotates with
 +                                    wrist_roll, but the BC dataset has wrist_roll essentially

@@ -24,9 +24,9 @@ from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback,
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
 PROJECT3_ROOT = Path(__file__).resolve().parents[2]
-R2D2_RL = PROJECT3_ROOT / "r2d2_rl"
+SIMULATION = PROJECT3_ROOT / "simulation"
 PICK101_ROOT = PROJECT3_ROOT / "external" / "pick-101"
-for path in (R2D2_RL, PICK101_ROOT):
+for path in (SIMULATION, PICK101_ROOT):
     str_path = str(path)
     if str_path not in sys.path:
         sys.path.insert(0, str_path)
@@ -195,7 +195,7 @@ def main() -> int:
     parser.add_argument(
         "--config",
         type=Path,
-        default=R2D2_RL / "configs" / "pick101_rcs" / "curriculum_finetune.yaml",
+        default=SIMULATION / "configs" / "pick101_rcs" / "curriculum_finetune.yaml",
     )
     parser.add_argument("--teacher", type=Path, default=None,
                         help="Override teacher checkpoint .zip (otherwise from config).")

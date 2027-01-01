@@ -1,6 +1,6 @@
 """End-to-end validation for the pixel-to-table projection pipeline.
 
-Loads the HW2 MuJoCo scene (which carries our wrist_cam), places a known
+Loads the SO-101 MuJoCo scene (which carries our wrist_cam), places a known
 green mocap sphere at a sequence of table-plane targets, renders the wrist
 camera, runs ``ColorBlockDetector``, and projects the detected centroid back
 to the base frame with ``PixelToTableProjector``. Reports per-trial error in
@@ -11,9 +11,9 @@ converts MuJoCo's camera frame ( +x right, +y up, -z forward) into the
 pinhole convention used by the projector ( +x right, +y down, +z forward) by
 right-multiplying the camera rotation by ``diag(1, -1, -1)``.
 
-Run from ``project3/`` after activating ``lerobot-p3``::
+Run from the repository root::
 
-    MUJOCO_GL=egl python scripts/validate_pixel_to_table.py --headless --save-overlays
+    MUJOCO_GL=egl python simulation/scripts/validate_pixel_to_table.py --headless --save-overlays
 """
 
 from __future__ import annotations
@@ -27,16 +27,16 @@ from pathlib import Path
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-R2D2_RL = REPO_ROOT / "r2d2_rl"
-sys.path.insert(0, str(R2D2_RL))
+SIMULATION = REPO_ROOT / "simulation"
+sys.path.insert(0, str(SIMULATION))
 
 from hybrid_control_rl.config import load_yaml_config
 from perception.color_block_detector import ColorBlockDetector
 from estimation.pixel_to_table import PixelToTableProjector
 
-DEFAULT_XML = R2D2_RL / "so101_model" / "so100_pos_ctrl.xml"
-DEFAULT_OUT = R2D2_RL / "outputs" / "pixel_to_table_validation"
-DEFAULT_CONFIG = R2D2_RL / "configs" / "hybrid_control_rl" / "calibration.yaml"
+DEFAULT_XML = SIMULATION / "so101_model" / "so100_pos_ctrl.xml"
+DEFAULT_OUT = SIMULATION / "outputs" / "pixel_to_table_validation"
+DEFAULT_CONFIG = SIMULATION / "configs" / "hybrid_control_rl" / "calibration.yaml"
 
 # MuJoCo's camera frame uses +y up, -z forward. Right-multiply the rotation
 # by this diagonal to obtain the standard image convention (+y down, +z fwd).
@@ -163,7 +163,7 @@ def main() -> int:
         return 3
     fovy = float(model.cam_fovy[cam_id])
 
-    # The HW2 arm renders RGB axis capsules and a translucent red ee_site
+    # The arm model renders RGB axis capsules and a translucent red ee_site
     # sphere near the gripper. They are visual-only (contype=0) but dominate
     # the wrist-camera view at ~8 cm distance, drowning out the 1 cm mocap
     # target on the table. Hide them at runtime — no effect on dynamics.

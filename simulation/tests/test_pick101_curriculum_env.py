@@ -14,7 +14,12 @@ import numpy as np
 
 os.environ.setdefault("MUJOCO_GL", "egl")
 
-from envs.pick101_rcs_curriculum_env import Pick101RcsLiftCurriculumEnv
+try:
+    from envs.pick101_rcs_curriculum_env import Pick101RcsLiftCurriculumEnv
+except ModuleNotFoundError as e:
+    if e.name not in ("rcs", "src"):
+        raise
+    raise unittest.SkipTest("needs RobotControlStack and pick-101, see simulation/README.md")
 
 
 class TestCurriculumSchedule(unittest.TestCase):

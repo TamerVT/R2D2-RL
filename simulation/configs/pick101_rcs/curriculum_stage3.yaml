@@ -7,7 +7,7 @@
 
 experiment:
   name: "lift_curriculum_s3_project3_rcs"
-  base_dir: "r2d2_rl/outputs/pick101_rcs"
+  base_dir: "simulation/outputs/pick101_rcs"
 
 training:
   timesteps: 1000000

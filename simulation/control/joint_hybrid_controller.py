@@ -154,5 +154,5 @@ def load_regressor(checkpoint: str | Path, device: str = "cpu"):
     try:
         from control.pregrasp_joint_regressor import load_pregrasp_checkpoint
     except ImportError:  # pragma: no cover
-        from r2d2_rl.control.pregrasp_joint_regressor import load_pregrasp_checkpoint
+        from simulation.control.pregrasp_joint_regressor import load_pregrasp_checkpoint
     return load_pregrasp_checkpoint(str(checkpoint), device=device)

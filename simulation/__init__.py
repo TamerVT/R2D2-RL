@@ -1,7 +1,7 @@
 """Project 3 hybrid-control/RL package.
 
-Most project modules still support the legacy flat imports used by scripts
-(``from estimation...``). Importing ``r2d2_rl`` adds this directory to
+The modules also support the flat imports used by scripts
+(``from estimation...``). Importing ``simulation`` adds this directory to
 ``sys.path`` so package-style imports also work from the repository root.
 """
 

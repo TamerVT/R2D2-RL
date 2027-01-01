@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.util
 import unittest
 from pathlib import Path
 
 import numpy as np
+
+if importlib.util.find_spec("rcs") is None:
+    raise unittest.SkipTest("needs RobotControlStack, see simulation/README.md")
 
 
 class ConfigHelpersTest(unittest.TestCase):

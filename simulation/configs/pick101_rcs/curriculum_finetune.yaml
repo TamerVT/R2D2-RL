@@ -1,10 +1,9 @@
 # Curriculum fine-tune from the 1.2 M state SAC teacher.
-# See r2d2_rl/scripts/train_pick101_curriculum_finetune.py + the plan file
-# by-searching-up-the-gleaming-bonbon.md.
+# Used by simulation/scripts/train_pick101_curriculum_finetune.py.
 
 experiment:
   name: "lift_curriculum_finetune_project3_rcs"
-  base_dir: "r2d2_rl/outputs/pick101_rcs"
+  base_dir: "simulation/outputs/pick101_rcs"
 
 training:
   timesteps: 1000000
@@ -13,7 +12,7 @@ training:
   save_freq: 100000
   seed: 43
   teacher_checkpoint: >-
-    r2d2_rl/outputs/pick101_rcs/lift_curriculum_s3_project3_rcs/20260524_050505_resumed/checkpoints/sac_lift_1200000_steps.zip
+    simulation/checkpoints/sac_lift_1200000_steps.zip
 
 sac:
   # Match the teacher's hyperparameters so the optimizer state behaves

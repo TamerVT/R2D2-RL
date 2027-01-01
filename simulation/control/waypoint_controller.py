@@ -48,7 +48,7 @@ class RcsWaypointController:
             try:
                 from control.pregrasp_joint_regressor import load_pregrasp_checkpoint
             except ImportError:  # pragma: no cover - package import path
-                from r2d2_rl.control.pregrasp_joint_regressor import load_pregrasp_checkpoint
+                from simulation.control.pregrasp_joint_regressor import load_pregrasp_checkpoint
 
             self._pregrasp_regressor = load_pregrasp_checkpoint(
                 self.pregrasp_regressor_checkpoint,
