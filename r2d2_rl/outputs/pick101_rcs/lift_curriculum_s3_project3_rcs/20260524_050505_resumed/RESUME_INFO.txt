@@ -1,4 +1,0 @@
-Resumed from: r2d2_rl/outputs/pick101_rcs/lift_curriculum_s3_project3_rcs/20260523_190034
-Timestamp: 20260524_050505
-Checkpoint: r2d2_rl/outputs/pick101_rcs/lift_curriculum_s3_project3_rcs/20260523_190034/checkpoints/sac_lift_1000000_steps.zip
-Resume step: 1000000
