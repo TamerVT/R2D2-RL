@@ -42,10 +42,11 @@ teleop demos come later.
 ```
 R2D2-RL/
 ├── SIM_WRIST_CAMERA_README.md      # this file
-├── ethz-course-2026/               # vendored ETH course reference repo
-│   └── hw2_robot_control_mdps/     # SO arm gym + MJCF — the sim we build on
-│       ├── env/so100_tracking_env.py
-│       ├── scripts/*.py            # interactive viewer, IK, PID, RL train
+├── hw2_robot_control_mdps/         # ETH course code: SO arm gym, viewer, IK, PID
+├── r2d2_rl/so101_model/            # robot model, copied from the course and edited
+│   ├── so100_pos_ctrl.xml          # entry-point MJCF (worldbody + lights)
+│   └── trs_so_arm100/so_arm100.xml # arm body tree + cameras  ← we edited
+├── scripts/*.py            # interactive viewer, IK, PID, RL train
 │       └── so101_gym/assets/
 │           ├── so100_pos_ctrl.xml          # entry-point MJCF (worldbody + lights)
 │           └── trs_so_arm100/
@@ -73,7 +74,7 @@ An existing conda env `lerobot-p3` already has every dependency
 Activate it:
 
 ```bash
-source /home/explo22/miniforge3/etc/profile.d/conda.sh
+source ~/miniforge3/etc/profile.d/conda.sh
 conda activate lerobot-p3
 ```
 
@@ -82,8 +83,8 @@ From scratch on another machine:
 ```bash
 mamba create -y -n lerobot-p3 python=3.12
 mamba activate lerobot-p3
-pip install -r ethz-course-2026/hw2_robot_control_mdps/requirements.txt
-pip install -e ethz-course-2026/hw2_robot_control_mdps
+pip install -r hw2_robot_control_mdps/requirements.txt
+pip install -e hw2_robot_control_mdps
 pip install imageio imageio-ffmpeg opencv-python
 ```
 
@@ -146,7 +147,7 @@ view. There is **no scene yet** (no table, blocks, or bowls); that comes next.
 
 ### 5.1 Where it lives in the MJCF
 
-The arm body tree is `ethz-course-2026/hw2_robot_control_mdps/so101_gym/assets/trs_so_arm100/so_arm100.xml`.
+The arm body tree is `r2d2_rl/so101_model/trs_so_arm100/so_arm100.xml`.
 Inside the `<body name="Fixed_Jaw">` element (the gripper / end-effector link),
 the model defines **two cameras**:
 
@@ -209,7 +210,7 @@ Open the MJCF and change the `wrist_cam` element. No build step — re-running
 `test_wrist_camera_feed.py` reloads it.
 
 ```
-ethz-course-2026/hw2_robot_control_mdps/so101_gym/assets/trs_so_arm100/so_arm100.xml
+r2d2_rl/so101_model/trs_so_arm100/so_arm100.xml
 ```
 
 Quick iteration loop:
@@ -312,7 +313,7 @@ generator and the real-robot code read from it.
 
 ```bash
 # activate env
-source /home/explo22/miniforge3/etc/profile.d/conda.sh && conda activate lerobot-p3
+source ~/miniforge3/etc/profile.d/conda.sh && conda activate lerobot-p3
 
 # run wrist-cam demo, save MP4
 MUJOCO_GL=egl python scripts/test_wrist_camera_feed.py --headless --save-video

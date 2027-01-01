@@ -26,8 +26,7 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 R2D2_RL = REPO_ROOT / "r2d2_rl"
-HW2_ROOT = REPO_ROOT / "ethz-course-2026" / "hw2_robot_control_mdps"
-DEFAULT_XML = HW2_ROOT / "so101_gym" / "assets" / "so100_pos_ctrl.xml"
+DEFAULT_XML = R2D2_RL / "so101_model" / "so100_pos_ctrl.xml"
 DEFAULT_OUT = R2D2_RL / "outputs" / "wrist_cam_demo"
 
 

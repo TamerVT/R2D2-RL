@@ -34,14 +34,7 @@ from hybrid_control_rl.config import load_yaml_config
 from perception.color_block_detector import ColorBlockDetector
 from estimation.pixel_to_table import PixelToTableProjector
 
-DEFAULT_XML = (
-    REPO_ROOT
-    / "ethz-course-2026"
-    / "hw2_robot_control_mdps"
-    / "so101_gym"
-    / "assets"
-    / "so100_pos_ctrl.xml"
-)
+DEFAULT_XML = R2D2_RL / "so101_model" / "so100_pos_ctrl.xml"
 DEFAULT_OUT = R2D2_RL / "outputs" / "pixel_to_table_validation"
 DEFAULT_CONFIG = R2D2_RL / "configs" / "hybrid_control_rl" / "calibration.yaml"
 

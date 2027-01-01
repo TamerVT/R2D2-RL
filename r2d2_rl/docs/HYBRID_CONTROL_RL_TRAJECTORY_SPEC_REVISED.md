@@ -16,7 +16,7 @@ Holding/recovery does not need a learned policy: gripper-closed transport with a
 
 - Wrist-camera smoke test: `scripts/test_wrist_camera_feed.py`.
 - Project/task documentation: `README.md`, `SIM_WRIST_CAMERA_README.md`, assignment PDF.
-- HW3 MuJoCo pick-place scenes and state access as reference material only: `ethz-course-2026/hw3_imitation_learning/hw3/sim_env.py`.
+- HW3 MuJoCo pick-place scenes and state access as reference material only: `hw3_imitation_learning/hw3/sim_env.py`.
 - HW3 teleop/zarr/demo tooling as reference material: `record_teleop_demos.py`, `compute_actions.py`, `dagger_eval.py`.
 - HW3 eval scripts and autograder-compatible policy names as compatibility references: `scripts/eval.py`, `student_eval/run_eval.py`, `ObstaclePolicy`, `MultiTaskPolicy`.
 - HW4 RL scaffolding as algorithm reference only: replay buffers, network modules, PPO/SAC train/eval layout.
